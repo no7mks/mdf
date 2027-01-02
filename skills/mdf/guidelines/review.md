@@ -59,6 +59,7 @@ Claim a measured regression only with measurements. Benchmarks are optional unle
 ## Fact
 
 During routine CR, check the current facts that the change affects.
+Use [Maintain and check facts](../references/fact.md) for routine checks and the scope of release and Full Fact Reviews.
 
 ## Design and Release
 

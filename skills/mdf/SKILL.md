@@ -23,7 +23,7 @@ If the project does not specify a language, use `zh-CN`.
 | --- | --- | --- |
 | `init` | Set up MDF in a repository. | [init](intents/init.md) |
 | `rfc` | Clarify a requirement for human confirmation. | [rfc](intents/rfc.md) |
-| `review` | Review a change independently. | [review](intents/review.md) |
+| `review` | Review or recheck a change, or check facts independently. | [review](intents/review.md) |
 | `verify` | Verify a change. | [verify](intents/verify.md) |
 | `deliver` | Deliver a confirmed requirement. | Not available |
 | `adhoc` | Handle work that the caller explicitly selects as adhoc. | Not available |
@@ -40,6 +40,9 @@ If the project does not specify a language, use `zh-CN`.
 | `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
 | `pr-observe` | Observe a PR without changes. | [pr-observe](references/pr-observe.md) |
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
+| `recheck` | Recheck changes after an earlier Review. | [recheck](references/recheck.md) |
+| `ig-review` | Review for IG or assess IG reports. | [ig-review](references/ig-review.md) |
+| `fact` | Maintain facts or check them for a change, a release or the whole repository. | [fact](references/fact.md) |
 | `review-shards` | Split a large review or test a disputed assumption. | [review-shards](references/review-shards.md) |
 | `verification` | Capture and judge verification results. | [verification](references/verification.md) |
 | `requirement` | Classify input and verify authorization. | [requirement](references/requirement.md) |
