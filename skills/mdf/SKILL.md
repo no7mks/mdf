@@ -22,7 +22,7 @@ If the project does not specify a language, use `zh-CN`.
 | Name | Use when | File |
 | --- | --- | --- |
 | `init` | Set up MDF in a repository. | [init](intents/init.md) |
-| `rfc` | Clarify a requirement for human confirmation. | Not available |
+| `rfc` | Clarify a requirement for human confirmation. | [rfc](intents/rfc.md) |
 | `review` | Review a change independently. | [review](intents/review.md) |
 | `verify` | Verify a change. | [verify](intents/verify.md) |
 | `deliver` | Deliver a confirmed requirement. | Not available |
@@ -42,6 +42,9 @@ If the project does not specify a language, use `zh-CN`.
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
 | `review-shards` | Split a large review or test a disputed assumption. | [review-shards](references/review-shards.md) |
 | `verification` | Capture and judge verification results. | [verification](references/verification.md) |
+| `requirement` | Classify input and verify authorization. | [requirement](references/requirement.md) |
+| `design` | Decide on and record a formal Design. | [design](references/design.md) |
+| `decision-versions` | Find, replace, or recover a FINAL or formal Design. | [decision-versions](references/decision-versions.md) |
 
 ## Guidelines
 
@@ -49,3 +52,4 @@ If the project does not specify a language, use `zh-CN`.
 | --- | --- | --- |
 | `general` | Start any MDF task. | [general](guidelines/general.md) |
 | `review` | Choose review angles for a change. | [review](guidelines/review.md) |
+| `requirement-design-review` | Review a requirement or Design independently. | [requirement-design-review](guidelines/requirement-design-review.md) |
