@@ -170,6 +170,12 @@ verification = subprocess.run(
 counts.append(verification.stdout.rstrip())
 if verification.returncode:
     error(Path("tests/test_verification.py"), 1, f"Verification tests exited with {verification.returncode}")
+coverage = subprocess.run(
+    [sys.executable, "tests/test_coverage.py"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+)
+counts.append(coverage.stdout.rstrip())
+if coverage.returncode:
+    error(Path("tests/test_coverage.py"), 1, f"Coverage tests exited with {coverage.returncode}")
 code = int(bool(errors))
 log = Path(".logs") / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
 log.parent.mkdir(exist_ok=True)
