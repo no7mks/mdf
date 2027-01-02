@@ -38,8 +38,8 @@ If mainline already contains the verified fix, use that source without another P
 
 1. [Identify the work](github-flow.md#identify-the-work). Match the Repo, remotes, source, Target, Worktree and existing PRs.
    For new work, isolate a temporary Branch and Worktree from the verified Target.
-   If local-only authorization precludes remote access, use a verified local Target and report the baseline.
-   Defer remote checks until access is available. Verify the remote before any Push.
+   If local work cannot use remote access, use a verified local Target and report the baseline.
+   Defer unavailable remote checks. Verify the remote and existing PRs before any Push.
 2. For existing work, confirm ownership. Check Git history, the [actual PR](pr-observe.md#identify-the-candidate), body and Delivery Context.
    If it is Ready, closed or merged, report the state and hand off. Do not continue Draft development.
    If closure is at risk, follow the [urgent correction rules](delivery-context.md#prevent-unintended-issue-closure).
@@ -61,7 +61,7 @@ Explain the gap. Complete the missing Review and confirmation. Recheck existing 
   Verify publication before marking the old version `Superseded` and linking the new version at the top.
   Update the Context for the affected scope.
 
-If an existing Issue or PR rejects a write, [recover the failed write](decision-versions.md#recover-from-failed-writes).
+If publication or a reference update fails on an existing Issue or PR, [recover the failed write](decision-versions.md#recover-from-failed-writes).
 Report it immediately, including a failed first post or deferred publication. Do not treat this as an absent PR.
 For Design, continue only with accessible disclosure, verifiable Review and confirmation, valid assumptions, authorization and no conflict.
 Otherwise pause dependent work. Complete pending writes when access returns.
@@ -88,6 +88,7 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
    Post any pending no-Issue Design unchanged in its own Comment with the original evidence. No new approval is necessary.
    Start the [Delivery Context](delivery-context.md#maintain-the-delivery-context). Cite the effective decisions.
    Maintain both PR records as work proceeds. Append further work to this Branch.
+   If you found an existing Draft, apply the same checks and complete only missing writes.
 
 ## Check readiness
 
@@ -132,8 +133,8 @@ Check `ready_for_review`, `convert_to_draft` and `head_ref_force_pushed`.
 Conversion to Draft proves prior Ready even without a Ready event. A forced update alone does not prove Squash.
 
 - If ever Ready or already squashed, append only, even after a return to Draft.
-- If evidence conflicts or is incomplete, obtain the missing facts first. Never infer eligibility from Draft status alone.
-- Only if neither event occurred, use [Squash once before the first Ready](github-flow.md#squash-once-before-the-first-ready).
+- If evidence conflicts or is incomplete, pause and obtain the missing facts first. Never infer eligibility from Draft status alone.
+- If the PR was never Ready and no Squash occurred, use [Squash once before the first Ready](github-flow.md#squash-once-before-the-first-ready).
   Preserve Merge Commits and their ancestors, shared history and others' work.
   With fewer than two eligible Commits, skip Squash and continue.
 
@@ -144,11 +145,11 @@ Use the exact freshly verified remote tip as the lease. Never use a tracking ref
 
 If only explicit authorization is missing, ask the project authority or Owner for it. Reuse existing authorization if applicable.
 For policy or permission blocks, ask the Owner for a compliant remedy.
-Keep the Draft and recheck after resolution. Do not bypass required Squash or change policy.
+In either case, keep the Draft. Explain the specific missing condition and recheck after resolution. Do not bypass required Squash or change policy.
 On concurrent change or lease rejection, stop writes. Preserve both histories and report the difference. Never refresh the lease to retry.
 
-Record successful Squash promptly in the Context. Distinguish local completion from confirmed Push.
 If Push is uncertain, check the remote tip before further writes.
+After a successful update, promptly record Squash in the Context. Distinguish local completion from confirmed Push.
 [Reassess Review](recheck.md#assess-candidate-changes) and [local verification](test-selection.md#reuse-local-results) by impact.
 Reuse applicable conclusions for history-only changes.
 
@@ -159,7 +160,8 @@ Reuse applicable conclusions for history-only changes.
    If the Target advances, [assess integration](github-flow.md#integrate-target-changes), including new callers even without conflicts.
 2. [Compare local work with the candidate](test-selection.md#compare-the-worktree-with-the-candidate).
    Commit and Push all intended changes and required fixes. Uncommitted or unpushed fixes cannot prove the remote Head works.
-   Confirm Review and verification still apply to that Head. Cover affected parts and gaps after any change.
+   After any Push, reread the PR. Confirm Review and verification still apply to its remote Head.
+   Cover affected parts and gaps after any change.
 3. [Recheck closure](delivery-context.md#prevent-unintended-issue-closure), including manual links and the actual Squash message.
    Confirm Ready authorization. If it is missing, report results and wait for that decision.
 4. When all conditions hold, immediately run [ready](github-flow.md#ready-and-merge).

@@ -58,6 +58,7 @@ For `adhoc`, verify the new scope and authorization in the original discussion. 
 ## Hand off
 
 Give the caller or the applicable Intent the following information in plain language.
+For ordinary delivery, use [deliver](../intents/deliver.md), [adhoc](../intents/adhoc.md) or [fix](../intents/fix.md) as applicable.
 
 - Goal, limits, and acceptance criteria, including behavior to preserve
 - Current authorization and its scope

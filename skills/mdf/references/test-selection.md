@@ -139,9 +139,9 @@ Use the project language and existing materials. Explain the candidate, actual s
 Include outcomes, unresolved work and relevant CI and Coverage findings.
 No Case inventory, standard report or saved SHA, Tree or Digest is necessary.
 
-The caller uses the Delivery Context for an ordinary PR.
+For an ordinary PR, the lead Agent records results in the [Delivery Context](delivery-context.md#maintain-the-delivery-context).
 For `support` without a PR, give the caller the same information for an accessible handoff. Do not create a PR for it.
-Leave independent CR, Test Review and review of missed tests to independent Reviewers.
+Leave independent CR, Test Review and review of missed tests to [independent Reviewers](../intents/review.md).
 
 Example handoff:
 
