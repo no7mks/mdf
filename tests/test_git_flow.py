@@ -519,12 +519,18 @@ class GitFlow(unittest.TestCase):
         self.cmd("push", cwd=peer)
         self.git("fetch", "upstream", "feature")
 
-        def reject(verified):
+        def reject(verified, branch="feature"):
             before = self.snapshot(self.repo)
-            self.cmd("catch-up", VERIFIED=verified, fail=True)
+            head = self.rev()
+            self.cmd("catch-up", VERIFIED=verified, BRANCH=branch, fail=True)
+            self.assertEqual(self.rev(), head)
             self.assertEqual(self.snapshot(self.repo), before)
             self.assertEqual(self.git("stash", "list"), "")
 
+        self.git("switch", "--detach")
+        reject(tip, branch="")
+        self.assertEqual(self.git("branch", "--show-current"), "")
+        self.git("switch", "feature")
         loose = self.repo / "loose"
         loose.touch()
         reject(tip)
@@ -550,6 +556,25 @@ class GitFlow(unittest.TestCase):
         other = self.change("other", cwd=peer)
         self.git("fetch", peer, "feature")
         reject(other)
+        self.git("replace", "--graft", other, "HEAD")
+        self.git("merge-base", "--is-ancestor", "HEAD", other)
+        self.git("--no-replace-objects", "merge-base", "--is-ancestor", "HEAD", other, fail=True)
+        reject(other)
+
+    def test_catch_up_uses_real_tree(self):
+        self.git("switch", "-c", "feature")
+        self.change("first")
+        self.cmd("push")
+        peer = self.clone("peer", "-b", "feature")
+        tip = self.change("peer", cwd=peer)
+        self.cmd("push", cwd=peer)
+        self.git("fetch", "upstream", "feature")
+        self.git("replace", tip, self.base)
+        self.git("merge-base", "--is-ancestor", "HEAD", tip, fail=True)
+        self.cmd("catch-up", VERIFIED=self.source())
+        self.assertEqual(self.rev(), tip)
+        self.assertEqual(self.git("write-tree"), self.rev("HEAD^{tree}", peer))
+        self.assertEqual(self.git("--no-replace-objects", "status", "--porcelain"), "")
 
     def test_a22_conclude(self):
         self.change("fixed", "target")
@@ -582,6 +607,37 @@ class GitFlow(unittest.TestCase):
         self.git("merge", "--no-ff", "--no-edit", "feature")
         self.git("push", "upstream", "trunk")
         self.assertEqual(self.cmd("inclusion", H=merged), "reachable")
+
+    def test_conclude_deletions_and_staged_resolution(self):
+        self.change("remove")
+        base = self.change("staged")
+        self.git("rm", "fixed", "remove")
+        target = self.change("staged", "target")
+        self.git("switch", "-c", "feature", base)
+        self.change("fixed", "edited")
+        self.change("remove", "edited")
+        head = self.change("staged", "feature")
+        self.cmd("integrate", T=target, fail=True)
+        (self.repo / "fixed").unlink()
+        self.git("rm", "remove")
+        (self.repo / "staged").write_text("resolved\n")
+        self.git("add", "fixed", "staged")
+        self.assertEqual(self.git("ls-files", "-u"), "")
+        (self.repo / "unrelated").touch()
+        paths = self.root / "paths"
+        paths.touch()
+        before = self.snapshot(self.repo)
+        self.cmd("conclude", PATHS_FILE=paths, T=target, fail=True)
+        self.assertEqual(self.snapshot(self.repo), before)
+        self.assertEqual(self.rev(), head)
+        self.assertEqual(self.rev("MERGE_HEAD"), target)
+        self.git("restore", "--staged", "fixed")
+        paths.write_bytes(b"fixed\0remove\0staged\0")
+        self.cmd("conclude", PATHS_FILE=paths, T=target)
+        self.assertEqual(self.git("show", "-s", "--format=%P"), f"{head} {target}")
+        self.assertEqual(self.git("ls-tree", "--name-only", "HEAD"), ".gitignore\nstaged")
+        self.assertEqual(self.git("show", "HEAD:staged"), "resolved")
+        self.assertEqual(self.git("status", "--porcelain"), "?? unrelated")
 
 
 if __name__ == "__main__":

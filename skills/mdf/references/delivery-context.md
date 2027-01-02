@@ -67,6 +67,11 @@ Formatting or temporary write failures alone do not invalidate verifiable result
 
 ## Prevent unintended Issue closure
 
+**After Ready or during Watch, warn the Owner as soon as you identify any unintended closure risk.**
+Say that an external merge can happen at any time. Mention active auto-merge if known.
+Warn first, before further checks, pagination or correction. Do not initiate a merge.
+Ordinary references alone require no warning and do not block delivery.
+
 For partial delivery, use ordinary references such as `Refs #42`.
 Allow automatic closure only if the whole requirement will be satisfied and project rules and authorization permit it.
 Check each part's actual effect on the current Target, any Revert, the proposed change and outstanding acceptance criteria.
@@ -79,22 +84,19 @@ An ordinary PR title alone does not block delivery.
 Check the actual PR at creation, before **every** transition to Ready, throughout Watch and immediately before initiating a merge.
 Reassess existing links when acceptance changes or another part loses its effect.
 
-**On finding a risk after Ready or during Watch, warn the Owner immediately.**
-Explain that an external merge can happen at any time. Mention active auto-merge if present.
-Do not wait for a merge or initiate one. Correct the risk within authorization.
+Complete all [closure checks](pr-observe.md#check-issue-closure), even after a warning and on a non-default Target.
 
-1. Read the current body with `view`. Inspect [messages and closure links](pr-observe.md#check-issue-closure).
+1. Check `closing` first, including links added manually in the interface.
+   `closing` omits pagination details. If the list is truncated or coverage is uncertain, verify all links.
+   Follow GraphQL `pageInfo` through the last page or use an independent, complete source.
+2. Even if the list is empty, read the current PR body with `view`.
    Check every Commit subject and body, including the Squash message.
    At the 250-Commit limit, use `local-messages` for the full verified range.
-2. Look for `close`, `fix` and `resolve` and their inflections followed by Issue references.
+3. In the body and messages, look for `close`, `fix` and `resolve` and their inflections followed by Issue references.
    Include case variants, optional colons and cross-repository references.
-   Ordinary references and subjects such as `fix: handle empty input` alone do not block delivery.
-3. Check `closing` for automatic closure, including links added manually in the interface.
-   An empty list cannot exclude closing keywords in Commits. Check even on a non-default Target.
-   `closing` omits pagination details. If the list is truncated or coverage is uncertain, verify all links before Ready.
-   Follow GraphQL `pageInfo` through the last page or use an independent, complete source.
+   Subjects such as `fix: handle empty input` alone do not block delivery.
 
-Correct risks within authorization. Repeat the checks after each correction.
+Correct risks within authorization. After each correction, reread the PR and repeat all checks.
 
 - Replace closing keywords with ordinary references in proposed text or with `edit-body` for an existing body.
 - For existing Commits, use a safe message in the [one permitted Squash](github-flow.md#squash-once-before-the-first-ready)
@@ -115,8 +117,9 @@ gh api graphql -f issue="$ISSUE_ID" -f pr="$PR_ID" \
   -f query='mutation($issue:ID!,$pr:ID!){removeCloseIssueReferences(input:{issueId:$issue,pullRequestIds:[$pr]}){clientMutationId}}'
 ```
 
-Record the risk and outcome in the Context. If risk remains or you cannot rule it out, alert the Owner.
-Block Ready and any merge by MDF, even if another party manages the merge.
+Record the risk and outcome in the Context. Avoid duplicate warnings for an unchanged risk.
+If risk remains or you cannot rule it out, block Ready and any merge by MDF.
+Report the blocker to the Owner unless already reported. This also applies to external merges.
 After the first Ready, never rewrite a Commit to remove a closing keyword.
 If the Issue closes before correction, check the whole requirement below.
 

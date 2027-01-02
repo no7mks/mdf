@@ -1,5 +1,9 @@
 # Follow an ordinary PR
 
+**As soon as you identify an unintended Issue closure risk, warn the Owner first.**
+Say that an external merge can happen at any time. Do not wait for remaining checks or corrections.
+Avoid duplicate warnings for an unchanged risk.
+
 ## Start following the PR
 
 As the lead Agent, [check the route](delivery.md#check-for-other-routes) and [authorization](delivery.md#check-authorization).
@@ -15,8 +19,7 @@ Check identity and [confirm inclusion](#confirm-inclusion) before assuming more 
 Use [read-only PR observation](pr-observe.md). On each observation:
 
 1. Check PR identity, state, Head, Target and conflicts. Recheck unknown mergeability later.
-   [Check for unintended closure](delivery-context.md#prevent-unintended-issue-closure), including manual links.
-   **Warn the Owner immediately on risk.** An external merge can happen at any time.
+   [Check for unintended closure](delivery-context.md#prevent-unintended-issue-closure). Check platform links before Commit messages.
    Correct within authority. Do not initiate a merge while the risk remains.
 2. If facts changed, [assess the candidate](#check-candidate-changes) and recheck inclusion.
    Do not discard late feedback when the PR leaves Watch.
@@ -195,7 +198,7 @@ After confirmed inclusion, handle independent items within authorization. A bloc
    By default, [remove each eligible temporary resource](github-flow.md#check-each-temporary-resource) once applicable handoff conditions hold.
    Skip absent resources. Recheck ownership and use each time. Protect long-lived lines and reused or uncertain resources.
    - **If the PR is still open, warn the caller before remote deletion that GitHub may automatically close the PR.**
-     This warning needs no new approval. If advance notice is impossible or the caller wants the PR kept open, keep the Branch.
+     This warning needs no new approval. If advance notice is impossible or the caller wants the PR kept open, keep the remote Branch.
    - For the remote Branch, require the exact tip `H` and no open dependents. Use `delete-remote` with the exact lease.
      On rejection, preserve the Branch and investigate. Local blockers alone do not prevent eligible remote removal.
      After deletion, check and report the actual PR state. Never close it yourself.

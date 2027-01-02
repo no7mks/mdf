@@ -86,6 +86,8 @@ If the histories diverge, preserve both and report the difference.
 ```sh
 # cmd: catch-up
 (
+  export GIT_NO_REPLACE_OBJECTS=1
+  test -n "$BRANCH" &&
   test "$(git branch --show-current)" = "$BRANCH" && test "$BRANCH" != "$TARGET" &&
   test -n "$VERIFIED" && test "$(git rev-parse --verify --end-of-options "${VERIFIED}^{commit}")" = "$VERIFIED" &&
   changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none) &&
@@ -164,7 +166,9 @@ Resolve conflicts within scope. Check the resulting content and reassess Review 
 ```
 
 If `integrate` stops for conflicts, verify that this merge belongs to the task.
-Resolve conflicts before listing the resolved paths in `PATHS_FILE`. Check the message in `MSG_FILE` for unintended Issue closure.
+List only the exact resolved paths in a nonempty, NUL-delimited `PATHS_FILE`. Include resolutions already staged, even deletions.
+Check each listed path for unrelated edits. This block updates tracked paths only.
+Check the message in `MSG_FILE` for unintended Issue closure.
 Inspect all staged changes, including automatic resolutions. This block commits the **entire index**.
 If unrelated work is present or the resolution exceeds scope, stop and report the blocker.
 
@@ -174,7 +178,7 @@ If unrelated work is present or the resolution exceeds scope, stop and report th
   test "$(git branch --show-current)" = "$BRANCH" &&
   test -n "$T" && test "$(git rev-parse --verify MERGE_HEAD)" = "$T" &&
   test -s "$PATHS_FILE" &&
-  git --literal-pathspecs add --pathspec-from-file="$PATHS_FILE" --pathspec-file-nul &&
+  git update-index --remove -z --stdin <"$PATHS_FILE" &&
   unmerged=$(git diff --name-only --diff-filter=U) && test -z "$unmerged" &&
   git commit -F "$MSG_FILE"
 )
