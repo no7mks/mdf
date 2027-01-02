@@ -45,8 +45,9 @@ Leave test selection, diagnostics, Coverage and failure handling to verification
 
 Look for changes across boundaries in responsibilities, dependency direction, shared contracts or consistency guarantees.
 For such changes, trace actual coupling and how failures spread.
-A directory move alone needs no Architecture Review if the boundaries stay the same.
-If a high-risk Design must change, refer it to the lead Agent for the Design process.
+If boundaries stay the same, a directory move alone needs no Architecture Review.
+Report deviations from the effective Design.
+If a high-risk Design must change, ask the lead Agent to return to the Design process.
 
 ## Performance
 
