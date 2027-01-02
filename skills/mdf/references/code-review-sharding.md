@@ -178,6 +178,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 材料限 objectives.md、code-review.md、fact-audit.md、CHANGE.md，以及 branch、catch-up、incremental-integration 的验证报告。
     另允许当前交付目录直属的 verification-report.md 与 delivery-summary.md，仅新增或修改。
   - PRP 的 ready→implemented 只认成功 consolidate 写下的证明原件，按原始 Git blob 核对；不能证明的转换不得算材料。
+  - release 与 hotfix 的首次归档提交由 Core 在固定 Git 树上重放。只认 manifest 的版本更新、目录搬迁、对象处置和链接改写。
+    版本根 Change、CHANGELOG 或搬迁不符时拒绝整笔提交。同一提交夹带的其他改动仍按原规则拒绝。
+  - release 与 hotfix 另接受 release-notes.json、归档后的版本说明页和 slug hotfix 的首次定版。
+    release 还接受 release-reconciliation.md 与 child 的 CHANGE.md。维护线以外的发布交付接受 bug-close.md 和 bug close 的状态转换。
   - 禁止 merge、实现、测试、工具或验证配置、规则、契约、可执行或特殊文件。改后撤销也须重审。
 - 合流 untouched_path 按原路径或精确移动目标是否真变更判定。resolved 须引用 changed 或 contract_changes 的准确 path:line。
 

@@ -52,6 +52,21 @@ def release_bump(context, notes, breaking):
     return categories, actual_bump, minimum_bump
 
 
+def closeout_rewrites(repo: Path, moves: dict[Path, Path]) -> dict[Path, str]:
+    return replacement_plan(
+        repo,
+        moves,
+        rewrite_inside_sources=False,
+        rewrite_inside_filter=lambda path: (
+            path.name == "CHANGE.md" or managed_delivery_markdown(path)
+            or (
+                path.relative_to(repo).parts[:2] in {("docs", "proposals"), ("docs", "bugs")}
+                and OBJECT_FILE_RE.fullmatch(path.name) is not None
+            )
+        ),
+    )
+
+
 def apply_version_closeout(
     repo: Path,
     context: dict[str, Any],
@@ -127,18 +142,7 @@ def apply_version_closeout(
                 "to": relative(repo, destination),
             }
         )
-    rewrites = replacement_plan(
-        repo,
-        moves,
-        rewrite_inside_sources=False,
-        rewrite_inside_filter=lambda path: (
-            path.name == "CHANGE.md" or managed_delivery_markdown(path)
-            or (
-                path.relative_to(repo).parts[:2] in {("docs", "proposals"), ("docs", "bugs")}
-                and OBJECT_FILE_RE.fullmatch(path.name) is not None
-            )
-        ),
-    )
+    rewrites = closeout_rewrites(repo, moves)
     protected = [relative(repo, path) for path in rewrites
                  if support and path.relative_to(repo).parts[:2] == ("docs", "bugs")]
     if protected:

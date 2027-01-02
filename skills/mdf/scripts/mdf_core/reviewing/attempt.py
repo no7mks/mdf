@@ -36,6 +36,7 @@ def delivery_at(repo, head, data):
 
 def _delivery_at(repo, head, data):
     from mdf_core.lifecycle.roster import require_roster
+    from mdf_core.foundation.textutil import stable_semver
     for folder in ('changes/unreleased', 'changes'):
         name = f"{folder}/{data['slug']}"
         raw = git(repo, 'show', f'{head}:{name}/delivery.json', check=False)
@@ -44,6 +45,14 @@ def _delivery_at(repo, head, data):
             require(all(fixed[k] == data[k] for k in ('branch', 'slug', 'start_commit')), '历史交付身份不符')
             fixed['roster'] = require_roster(fixed['roster'])
             return name, fixed
+    if data['branch'].startswith('hotfix/') and stable_semver(data['slug']) is None:
+        from mdf_core.lifecycle.hotfix_version import delivery_record
+        record = delivery_record(repo, data['branch'], ref=head)
+        if record:
+            path, fixed = record
+            require(all(fixed.get(k) == data[k] for k in ('branch', 'slug', 'start_commit')), '历史交付身份不符')
+            fixed['roster'] = require_roster(fixed['roster'])
+            return path.rsplit('/', 1)[0], fixed
     require(False, '历史交付材料缺失')
 
 
