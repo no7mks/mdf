@@ -39,7 +39,7 @@
 - 解析每份 YAML 的所有文档。只查语法。
 - 检查 Markdown 的 UTF-8 编码和代码围栏。
 - 检查 Skill 入口及其 YAML front matter。`name` 和 `description` 均须为非空字符串。
-- 核对行内链接、图片和引用式定义的本地目标。忽略代码、外链和 anchor。
+- 核对行内链接、图片和引用式定义的本地目标。忽略围栏代码块、行内代码、外链和 anchor。用围栏写代码块。
   `/` 表示仓根。相对路径从当前文件所在目录算起。
   目标须存在且在仓内。Skill 的链接须留在 `skills/mdf/` 内。
 - 从 Skill 入口沿链接查找每份 Intent、Reference 和 Guideline。
@@ -207,13 +207,19 @@ gh pr merge "$N" -R "$REPO" --merge --match-head-commit "$H" --subject "chore: �
 首次自动合入时，确认 `gh pr view` 返回的 `mergedBy.login` 为 `app/github-actions`。
 取 `mergeCommit.oid` 为 `M`。确认 `M` 有两个 parent，第二个为 `H`。
 确认 `H` 从最新 `origin/v5` 可达。
+若 `v5` 已检出，在该 worktree 内快进同步。
 
 ```bash
 gh pr view "$N" -R "$REPO" --json state,mergedBy,mergeCommit,headRefOid
 git fetch origin refs/heads/v5:refs/remotes/origin/v5
 git rev-list --parents -n 1 "$M"
 git merge-base --is-ancestor "$H" origin/v5
-git fetch origin refs/heads/v5:refs/heads/v5
+V5_WT=$(git for-each-ref --format='%(worktreepath)' refs/heads/v5)
+if [ -n "$V5_WT" ]; then
+  git -C "$V5_WT" pull --ff-only --no-tags origin v5
+else
+  git fetch origin refs/heads/v5:refs/heads/v5
+fi
 git merge-base --is-ancestor "$M" v5
 git status --porcelain --ignored
 ```
