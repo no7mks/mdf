@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -210,6 +211,13 @@ class GitFlow(unittest.TestCase):
         self.scope("resolve", REF=self.base, cwd=shallow, fail=True)
         self.assertEqual(self.example("scope-depth").stderr, "")
 
+    def test_pr_closure_queries(self):
+        text = (REFERENCES / "pr-observe.md").read_text()
+        for name, fields in (("view", {"title", "body", "headRefOid"}), ("closing", {"closingIssuesReferences"})):
+            line = re.search(rf"^# cmd: {name}\n(.+)$", text, re.M)[1]
+            args = shlex.split(line)
+            self.assertLessEqual(fields, set(args[args.index("--json") + 1].split(",")))
+
     def test_partial_clone_local_reads(self):
         self.assertIn("git version", self.cmd("local-git"))
         tip = self.change("added")
@@ -228,6 +236,9 @@ class GitFlow(unittest.TestCase):
         before = missing()
         self.assertIn(self.rev("HEAD:added"), before)
         self.assertEqual(self.cmd("local-messages", **args), f"{tip} added")
+        later = self.change("later")
+        self.git("push", "upstream", "trunk")
+        self.cmd("local-messages", fail=True, **(args | {"HEAD_SHA": later}))
         for command in ("net-diff", "read-file", "staged"):
             self.cmd(command, fail=True, **args)
             self.assertEqual(missing(), before)

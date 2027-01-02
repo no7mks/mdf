@@ -16,7 +16,8 @@ Do not fetch or change refs. Leave Module selection, test coverage and acceptanc
 ## Check local Git
 
 Use Git 2.45.0 or later for these commands and `local-messages`.
-Check the installed build before use. If the check fails, stop only the affected operation.
+Check the installed build before use. If the version is older or the command fails, stop only the affected operation.
+Report the required version and option. Ask the caller to use a supported build.
 
 ```sh
 # cmd: local-git

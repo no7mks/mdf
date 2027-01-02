@@ -127,7 +127,8 @@ Check all edits in those files. Never use an empty Commit as a placeholder.
   xargs -0 sh -c '
     for p do
       test -n "$p" || { echo "Empty path." >&2; exit 1; }
-      if test -d "$p" && test ! -L "$p"; then
+      if test -d "$p" && test ! -L "$p" &&
+         ! git rev-parse -q --verify ":${p#./}" >/dev/null; then
         echo "List individual files in this directory: $p" >&2; exit 1
       fi
       indexed=$(git --literal-pathspecs ls-files -- "$p") || exit 1

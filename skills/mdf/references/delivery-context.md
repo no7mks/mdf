@@ -120,8 +120,8 @@ gh api graphql -f issue="$ISSUE_ID" -f pr="$PR_ID" \
 ```
 
 Record the risk and outcome in the Context. Avoid duplicate warnings for an unchanged risk.
-If risk remains or you cannot rule it out, do not mark the PR Ready.
-If the PR is still a Draft, keep it there. Block any merge by MDF.
+If risk remains or you cannot rule it out, block Ready and any merge by MDF.
+Keep an existing Draft open in that state.
 Report the blocker to the Owner unless already reported. This also applies to external merges.
 After the first Ready, never rewrite a Commit to remove a closing keyword.
 If the Issue closes before correction, check the whole requirement below.
