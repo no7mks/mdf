@@ -5,8 +5,11 @@ If IG calls this Intent, follow [Independent Review for IG](../references/ig-rev
 A standalone Review grants no permission to modify, merge or release anything.
 If the caller requests only Test or Fact Review, answer only that question.
 Do not claim a complete business CR on that basis.
+For a standalone Fact request, release facts or a Full Fact Review, use [Maintain and check facts](../references/fact.md).
 
 ## Prepare the request
+
+Before requesting Review, the author must [maintain the affected facts](../references/fact.md).
 
 As the lead Agent, obtain independent local CR for every business change.
 This includes `adhoc`, ports and rework, even with `--yolo`.
@@ -106,8 +109,8 @@ Never defer the following issues on your own to let delivery proceed.
 - A gap in required Review
 
 For missing Review, obtain independent coverage of the gap before proceeding.
-For the other problems, require a fix and an independent recheck in this round.
-Only if the Owner explicitly accepts a waivable risk for later action, follow that decision within its scope.
+For the other problems, check whether the Owner explicitly accepted a waivable risk for later action.
+If so, follow that decision only within its scope. Otherwise, require a fix and an independent recheck in this round.
 On recheck, use [Recheck a change](../references/recheck.md) to decide whether earlier decisions still apply.
 Ask the Owner to decide on risks beyond your authority.
 Respect requirements that permit no waiver. Even after risk acceptance, keep failures visible as FAIL.
