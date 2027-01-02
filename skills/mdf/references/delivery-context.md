@@ -57,17 +57,20 @@ PR order, a merged Head or a closed Issue alone cannot establish completion.
 If you cannot confirm completion, remove the closure risk. Report remaining work if the Issue closed in error.
 
 Check each proposed Commit message, including the Squash message, before writing it.
-At creation, check the proposed PR title and body and all local Commit messages.
-As soon as the PR exists and before **every** transition to Ready, repeat these checks on the actual PR.
+Before creation, check the proposed PR body and all local Commit messages for closure.
+An ordinary PR title alone does not block delivery.
+As soon as the PR exists and before **every** transition to Ready, check the following on the actual PR.
 
 1. Read the current body with `view`. Inspect [messages and closure links](pr-observe.md#check-issue-closure).
-   Check every Commit subject and body. At the 250-Commit limit, use `local-messages` for the full verified range.
+   Check every Commit subject and body, including the Squash message.
+   At the 250-Commit limit, use `local-messages` for the full verified range.
 2. Look for `close`, `fix` and `resolve` and their inflections followed by Issue references.
    Include case variants, optional colons and cross-repository references.
    Ordinary references and subjects such as `fix: handle empty input` alone do not block delivery.
 3. Check `closing` for automatic closure, including links added manually in the interface.
    An empty list cannot exclude closing keywords in Commits. Check even on a non-default Target.
-   If results are incomplete, obtain independent confirmation, for example from someone with access to the Development sidebar.
+   `closing` omits pagination details. If the list is truncated or coverage is uncertain, verify all links before Ready.
+   Follow GraphQL `pageInfo` through the last page or use an independent, complete source.
 
 Correct risks within authorization. Repeat the checks after each correction.
 

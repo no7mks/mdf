@@ -31,7 +31,8 @@ For the following work, leave this procedure. If the required Intent is unavaila
 
 If only historical lines need a fix, do not create a mainline PR.
 If mainline also needs the fix, handle the authorized mainline repair here first.
-Record the pending port for `hotfix`. It must wait for verified inclusion on mainline.
+Note the pending port for `hotfix` in the Delivery Context or other accessible handoff material.
+It must wait for verified inclusion on mainline.
 If mainline already contains the verified fix, use that source without another PR.
 
 ## Start the work
@@ -61,10 +62,11 @@ Explain the gap. Complete the missing Review and confirmation. Recheck existing 
   Verify publication before marking the old version `Superseded` and linking the new version at the top.
   Update the Context for the affected scope.
 
-If publication or a reference update fails on an existing Issue or PR, [recover the failed write](decision-versions.md#recover-from-failed-writes).
-Report it immediately, including a failed first post or deferred publication. Do not treat this as an absent PR.
-For Design, continue only with accessible disclosure, verifiable Review and confirmation, valid assumptions, authorization and no conflict.
-Otherwise pause dependent work. Complete pending writes when access returns.
+On an existing Issue or PR, report failed writes immediately. [Complete pending writes](decision-versions.md#recover-from-failed-writes) when access returns.
+If Design publication fails there, [disclose the gap to collaborators and successors](decision-versions.md#formal-design-pending-on-an-existing-issue-or-pr).
+While the Design remains unpublished there, continue only with accessible disclosure, verifiable Review and Owner confirmation, valid assumptions, authorization and no conflict.
+After publication, a missing marker or stale reference alone does not invalidate a verifiable decision.
+Point to the effective version wherever possible and identify the pending updates.
 Never start regular delivery under an unpublished FINAL.
 
 ## Develop and open the Draft
@@ -79,13 +81,16 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
 2. If limited to local work, stop before Push. Report the Branch, results and missing remote authorization.
    Continue only authorized local work.
 3. With remote authorization and no existing PR, prepare an explicit title and [PR body](delivery-context.md#write-the-pr-body).
-   Check both and the Commit messages. Push the first substantive Commit and immediately open a Draft.
+   Check the body and Commit messages for closure. Push the first substantive Commit and immediately open a Draft.
    If already pushed, check for an existing PR before completing any missing action.
    Do not wait for complete implementation, Review or smoke.
-4. If creation fails or times out, repeat `find-pr`. Match the Repo, source and Target across existing PRs.
-   Resume the matching Draft. Retry creation once only after confirming absence.
+4. If creation fails or the result is unclear, repeat `find-pr`. Match the Repo, source and Target.
+   Resume only a matching open Draft.
+   If the PR is Ready, closed, merged or retargeted, [recheck identity and state](#start-the-work).
+   If either is unclear, pause Draft actions and investigate. Do not infer absence.
+   Retry creation once only after confirming absence.
    If lookup or retry fails, report the known remote state and remaining work. Never duplicate the Commit.
-5. Once the Draft exists, check actual closure links and messages.
+5. Once the Draft exists, check the actual body, Commit messages and closure links.
    Post any pending no-Issue Design unchanged in its own Comment with the original evidence. No new approval is necessary.
    Start the [Delivery Context](delivery-context.md#maintain-the-delivery-context). Cite the effective decisions.
    Maintain both PR records as work proceeds. Append further work to this Branch.
