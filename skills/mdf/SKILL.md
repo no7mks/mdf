@@ -39,8 +39,10 @@ If the project does not specify a language, use `zh-CN`.
 | `github-flow` | Work with Git and GitHub. | [github-flow](references/github-flow.md) |
 | `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
 | `pr-observe` | Observe a PR without changes. | [pr-observe](references/pr-observe.md) |
-| `delivery` | Take an ordinary PR from authorization to Ready. | [delivery](references/delivery.md) |
+| `delivery` | Take an ordinary PR from authorization through Ready and follow-up. | [delivery](references/delivery.md) |
 | `delivery-context` | Maintain PR records and prevent unintended Issue closure. | [delivery-context](references/delivery-context.md) |
+| `pr-watch` | Follow a PR after Ready, handle feedback, merge and clean up. | [pr-watch](references/pr-watch.md) |
+| `delivery-recovery` | Resume an existing delivery after a pause, handoff or Compaction. | [delivery-recovery](references/delivery-recovery.md) |
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
 | `recheck` | Recheck changes after an earlier Review. | [recheck](references/recheck.md) |
 | `ig-review` | Review for IG or assess IG reports. | [ig-review](references/ig-review.md) |
