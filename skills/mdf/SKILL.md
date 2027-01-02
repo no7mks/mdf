@@ -36,7 +36,9 @@ If the project does not specify a language, use `zh-CN`.
 
 | Name | Use when | File |
 | --- | --- | --- |
-| `github-flow` | Work with Git and GitHub. | Not available |
+| `github-flow` | Work with Git and GitHub. | [github-flow](references/github-flow.md) |
+| `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
+| `pr-observe` | Observe a PR without changes. | [pr-observe](references/pr-observe.md) |
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
 
 ## Guidelines

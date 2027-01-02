@@ -9,6 +9,7 @@ D2 decides the CLI runtime and YAML library. S14 can keep or replace this tool.
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -157,6 +158,12 @@ except subprocess.CalledProcessError:
     head = "unborn"
 state = "dirty" if git("status", "--porcelain") else "clean"
 counts = check()
+flow = subprocess.run(
+    [sys.executable, "scripts/test_git_flow.py"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+)
+counts.append(flow.stdout.rstrip())
+if flow.returncode:
+    error(Path("scripts/test_git_flow.py"), 1, f"Git Flow tests exited with {flow.returncode}")
 code = int(bool(errors))
 log = Path(".logs") / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
 log.parent.mkdir(exist_ok=True)
