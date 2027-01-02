@@ -11,7 +11,7 @@ Stop there. Do not invent a procedure.
 1. Read the `general` Guideline from the Guidelines table.
 2. Select the Intent for the user's request from the table below.
 3. Read the selected Intent.
-4. Load only the References and Guidelines that the Intent links to and the relevant project rules.
+4. Follow links from the Intent through the files you load. Read only the applicable instructions and project rules.
 
 Use English for the Skill, References, Guidelines, CLI fields, and code.
 Use the project `language` for conversation and human-readable materials.
@@ -25,9 +25,9 @@ If the project does not specify a language, use `zh-CN`.
 | `rfc` | Clarify a requirement for human confirmation. | [rfc](intents/rfc.md) |
 | `review` | Review or recheck a change, or check facts independently. | [review](intents/review.md) |
 | `verify` | Verify a change. | [verify](intents/verify.md) |
-| `deliver` | Deliver a confirmed requirement. | Not available |
-| `adhoc` | Handle work that the caller explicitly selects as adhoc. | Not available |
-| `fix` | Restore established behavior. | Not available |
+| `deliver` | Deliver a confirmed requirement, optionally with `--yolo`. | [deliver](intents/deliver.md) |
+| `adhoc` | Handle work that the caller explicitly selects as adhoc. | [adhoc](intents/adhoc.md) |
+| `fix` | Restore established behavior. | [fix](intents/fix.md) |
 | `release` | Prepare a regular release. | Not available |
 | `hotfix` | Deliver a fix on a maintenance branch. | Not available |
 | `upgrade` | Adapt a project to a specified MDF version. | Not available |
