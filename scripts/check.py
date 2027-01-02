@@ -139,7 +139,7 @@ def check():
         if path not in seen:
             seen.add(path)
             pending.extend(graph.get(path, []))
-    routes = {p for p in files if p.suffix == ".md" and any(d in p.parents for d in ROUTES)}
+    routes = {p for p in files if p.suffix.lower() == ".md" and any(d in p.parents for d in ROUTES)}
     for path in sorted(routes - seen):
         error(path, 1, "unreachable from SKILL.md")
     return [

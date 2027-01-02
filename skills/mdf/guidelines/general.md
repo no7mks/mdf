@@ -17,7 +17,7 @@ Ask the Owner how to adapt the project. Do not overwrite the rule with a templat
 - Within your authorization, you may plan the work, investigate issues, and make fixes.
 - For business changes, obtain an independent CR.
 - Independent Reviewers provide evidence. The lead Agent decides and explains the reasons.
-- Reuse valid results for unaffected work. Never extend a PASS to unreviewed or untested work.
+- Reuse valid results for unaffected work. Never reuse a PASS for unreviewed or untested work or where the result no longer applies.
 - Never report an invalid result or a missing capability as PASS.
 
 ## Automation

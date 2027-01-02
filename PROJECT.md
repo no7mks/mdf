@@ -179,6 +179,7 @@ gh run view "$RUN_ID" -R "$REPO" --log
 gh pr view "$N" -R "$REPO" --json state,baseRefName,headRefOid,isDraft,mergedBy,mergeCommit
 ```
 
+忽略 Draft PR 在 `opened` 时产生的 `skipped` 记录。
 从列表取本次 Ready 事件的 `RUN_ID`。普通 PR 等待 workflow 合入。
 若 PR 修改 workflow 文件（含改名移出），job 会提示并跳过 Merge。
 `GITHUB_TOKEN` 缺少修改 workflow 的权限。此时核对日志和 PR 状态。
@@ -197,7 +198,7 @@ gh pr merge "$N" -R "$REPO" --merge --match-head-commit "$H" --subject "chore: �
 ### 6. 核验、同步与清理
 
 回读 PR。确认状态为 `MERGED` 且最终 Head 等于 `H`。
-首次自动合入时另查 `mergedBy.login` 为 `github-actions[bot]`。
+首次自动合入时，确认 `gh pr view` 返回的 `mergedBy.login` 为 `app/github-actions`。
 取 `mergeCommit.oid` 为 `M`。确认 `M` 有两个 parent，第二个为 `H`。
 确认 `H` 从最新 `origin/v5` 可达。只在 `S01` 按[实现计划 §6.4](https://github.com/no7mks/mdf/issues/231#issuecomment-8303473708)探测直接 Push 保护。
 
