@@ -283,6 +283,12 @@ class GitFlow(unittest.TestCase):
         self.cmd("push", BRANCH="local")
         self.assertEqual(self.rev("local", self.remote), combined)
 
+        self.git("switch", "trunk")
+        self.change("one")
+        tip = self.change("two")
+        self.cmd("squash", BRANCH="trunk", BASE=self.base, OLD=tip, fail=True)
+        self.assertEqual(self.rev("trunk"), tip)
+
     def test_a10_partial(self):
         target = self.change("target")
         self.git("switch", "-c", "feature", self.base)

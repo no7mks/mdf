@@ -200,6 +200,7 @@ If recovery or the tree check fails, preserve the state for investigation. Do no
 # cmd: squash
 (
   test "$(git branch --show-current)" = "$BRANCH" &&
+  test "$BRANCH" != "$TARGET" &&
   test "$(git rev-parse --verify HEAD)" = "$OLD" &&
   changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none) &&
   test -z "$changes" &&
