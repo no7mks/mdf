@@ -209,6 +209,35 @@ class GitFlow(unittest.TestCase):
         self.scope("resolve", REF=self.base, cwd=shallow, fail=True)
         self.assertEqual(self.example("scope-depth").stderr, "")
 
+    def test_partial_clone_local_reads(self):
+        self.assertIn("git version", self.cmd("local-git"))
+        tip = self.change("added")
+        self.git("push", "upstream", "trunk")
+        self.git("config", "uploadpack.allowFilter", "true", cwd=self.remote)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=self.remote)
+        partial = self.clone("partial", "--filter=blob:none", "--no-checkout")
+        trace = self.root / "trace"
+        trace.touch()
+        args = dict(cwd=partial, GIT_TRACE=trace, BASE=self.base, HEAD_SHA=tip, FILE="added")
+
+        def missing():
+            objects = self.git("rev-list", "--objects", "--all", "--missing=print", cwd=partial)
+            return {line[1:] for line in objects.splitlines() if line.startswith("?")}
+
+        before = missing()
+        self.assertIn(self.rev("HEAD:added"), before)
+        self.assertEqual(self.cmd("local-messages", **args), f"{tip} added")
+        for command in ("net-diff", "read-file", "staged"):
+            self.cmd(command, fail=True, **args)
+            self.assertEqual(missing(), before)
+            self.assertNotIn("upload-pack", trace.read_text())
+
+        # Prove the remote works and the trace detects a real request.
+        self.assertIn("+added", self.git("diff", self.base, tip, **args))
+        self.assertIn("upload-pack", trace.read_text())
+        self.assertLess(missing(), before)
+        self.assertIn("+added", self.cmd("net-diff", **args))
+
     def test_a07_isolation(self):
         (self.repo / "fixed").write_text("staged\n")
         self.git("add", "fixed")

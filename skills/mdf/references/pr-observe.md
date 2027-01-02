@@ -99,11 +99,12 @@ Even with no closure links, the title can enter the Merge Commit message and clo
 Inspect every Commit message, including the Squash message, for closing keywords.
 Check automatic closure links, including manual links in the interface. Ordinary references alone do not block delivery.
 The PR Commits endpoint returns at most 250 Commits. At the limit, check the full range with local Git history.
+Before `local-messages`, [check local Git](git-scope.md#check-local-git).
 Use `BASE` for the verified PR base SHA. If local objects are missing, report incomplete coverage.
 
 ```sh
 # cmd: local-messages
-git --no-optional-locks --no-lazy-fetch log --format='%H %B' "${BASE}..${HEAD_SHA}" --
+GIT_ALLOW_PROTOCOL= git --no-optional-locks --no-lazy-fetch log --format='%H %B' "${BASE}..${HEAD_SHA}" --
 ```
 
 Before reporting, repeat `view`. If the Head changed, identify the old Head to which the results apply.
