@@ -1,5 +1,7 @@
 # Restore established behavior
 
+To continue existing work, start with [delivery recovery](../references/delivery-recovery.md). For new work, continue below.
+
 [Check the route](../references/requirement.md#choose-the-route). A clear request to repair a regression can express `fix` without a keyword.
 Keep the caller's explicit choice of `adhoc` or regular delivery.
 For Release or maintenance work, check the [other routes](../references/delivery.md#check-for-other-routes).

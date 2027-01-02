@@ -1,5 +1,7 @@
 # Deliver adhoc work
 
+To continue existing work, start with [delivery recovery](../references/delivery-recovery.md). For new work, continue below.
+
 [Check the route](../references/requirement.md#choose-the-route). Use `$mdf adhoc` only when the caller selects it.
 You may suggest an RFC or a repair. Leave the choice to the caller.
 For an explicit MDF Upgrade, follow the [other routes](../references/delivery.md#check-for-other-routes).

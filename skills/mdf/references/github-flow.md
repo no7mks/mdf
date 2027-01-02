@@ -15,7 +15,7 @@ These rules apply even if local defaults or a request conflict with them.
 | `TITLE`, `BODY_FILE` | PR title and path to the PR body |
 | `PATHS_FILE`, `MSG_FILE` | Path list and Commit message files outside the Worktree |
 | `OLD`, `BASE`, `NEW` | Original local tip, last Commit to preserve and new local tip |
-| `VERIFIED` | Remote source tip from a fresh query before Squash |
+| `VERIFIED` | Remote source tip from a fresh query |
 
 Use full Commit SHAs. Run each block separately. On error, stop that operation.
 Keep the evidence and report the cause, impact and remaining work.
@@ -63,6 +63,41 @@ An unrelated dirty main Worktree does not block this step.
 ```sh
 # cmd: isolate
 git worktree add --no-track -b "$BRANCH" "$WT" "$T"
+```
+
+To resume an open PR, use `source-tip` below. Match the exact remote tip `VERIFIED` to the PR's `headRefOid`.
+If the object is missing, use `fetch-head` below. Verify the match again.
+If the local Branch does not exist, create it in a separate Worktree.
+
+```sh
+# cmd: resume
+(
+  test -n "$VERIFIED" && test "$BRANCH" != "$TARGET" &&
+  test "$(git rev-parse --verify --end-of-options "${VERIFIED}^{commit}")" = "$VERIFIED" &&
+  git worktree add --no-track -b "$BRANCH" "$WT" "$VERIFIED"
+)
+```
+
+For an existing Branch, use its own Worktree. If necessary, check it out in an unused separate Worktree.
+Inspect local changes and unpublished Commits first.
+Only to fast-forward the same Branch, use this block in its clean, idle Worktree.
+If the histories diverge, preserve both and report the difference.
+
+```sh
+# cmd: catch-up
+(
+  export GIT_NO_REPLACE_OBJECTS=1
+  test -n "$BRANCH" &&
+  test "$(git branch --show-current)" = "$BRANCH" && test "$BRANCH" != "$TARGET" &&
+  test -n "$VERIFIED" && test "$(git rev-parse --verify --end-of-options "${VERIFIED}^{commit}")" = "$VERIFIED" &&
+  changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none) &&
+  test -z "$changes" &&
+  git merge-base --is-ancestor HEAD "$VERIFIED" || exit 1
+  for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG sequencer; do
+    file=$(git rev-parse --git-path "$marker") && test ! -e "$file" || exit 1
+  done
+  git merge --ff-only --no-autostash --no-overwrite-ignore "$VERIFIED"
+)
 ```
 
 ## Commit and open a Draft
@@ -127,6 +162,52 @@ Resolve conflicts within scope. Check the resulting content and reassess Review 
 (
   test "$(git branch --show-current)" = "$BRANCH" &&
   git merge --no-ff --no-autostash --no-overwrite-ignore --no-edit "$T"
+)
+```
+
+If `integrate` stops for conflicts, verify that this merge belongs to the task.
+List only the exact resolved paths in a nonempty `PATHS_FILE`. End each path with NUL.
+Include resolutions already staged, even deletions.
+Check each listed path for unrelated edits. This block updates tracked paths only.
+It checks the entire list before staging. It skips verified deletions already in the index.
+If a listed path has `skip-worktree` or `assume-unchanged`, stop. Preserve the flags and investigate.
+Check the message in `MSG_FILE` for unintended Issue closure.
+Inspect all staged changes, including automatic resolutions. This block commits the **entire index**.
+If unrelated work is present or the resolution exceeds scope, stop and report the blocker.
+
+```sh
+# cmd: conclude
+(
+  test -n "$BRANCH" &&
+  test "$(git branch --show-current)" = "$BRANCH" &&
+  test -n "$T" && test "$(git rev-parse --verify MERGE_HEAD)" = "$T" &&
+  test -s "$PATHS_FILE" &&
+  stage_list=$(mktemp) || exit 1
+  trap 'rm -f "$stage_list"' EXIT
+  # Some xargs implementations drop empty paths.
+  xargs -0 printf "%s\0" <"$PATHS_FILE" | cmp -s - "$PATHS_FILE" &&
+  xargs -0 sh -c '
+    for path do
+      path=${path#./}
+      flags=$(git --literal-pathspecs ls-files -v -- "$path") || exit 1
+      case "$flags" in
+        "H "*|"M "*)
+          for stage in 0 1 2 3; do
+            git rev-parse -q --verify ":$stage:$path" >/dev/null && break
+          done || exit 1
+          printf "%s\0" "$path" || exit 1 ;;
+        "")
+          test ! -e "$path" && test ! -L "$path" &&
+          { test "$(git cat-file -t "HEAD:$path" 2>/dev/null)" = blob ||
+            test "$(git cat-file -t "MERGE_HEAD:$path" 2>/dev/null)" = blob; } || exit 1 ;;
+        *) exit 1 ;;
+      esac
+    done
+  ' sh <"$PATHS_FILE" >"$stage_list" &&
+  { test ! -s "$stage_list" ||
+    git --literal-pathspecs add -u --pathspec-from-file="$stage_list" --pathspec-file-nul; } &&
+  unmerged=$(git diff --name-only --diff-filter=U) && test -z "$unmerged" &&
+  git commit -F "$MSG_FILE"
 )
 ```
 

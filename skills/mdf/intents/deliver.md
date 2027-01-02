@@ -1,5 +1,7 @@
 # Deliver a confirmed requirement
 
+To continue existing work, start with [delivery recovery](../references/delivery-recovery.md). For new work, continue below.
+
 For `$mdf deliver [--yolo]`, [check the route](../references/requirement.md#choose-the-route).
 For regular delivery, verify the [effective FINAL](../references/decision-versions.md#find-the-effective-decision) on the specified Issue.
 
