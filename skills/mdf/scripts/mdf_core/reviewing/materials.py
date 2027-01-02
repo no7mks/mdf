@@ -12,6 +12,7 @@ from mdf_core.workspace.merge_policy import ancestor
 from .attempt import delivery_at, identity
 from .evidence import current_session, read_recorded_json
 from .git_evidence import blob_contents, changes
+from .release_archive import MANIFEST, archive_paths, release_material
 from .testing_inputs import description_only, testing_page, tool_input
 from .worktree import git
 
@@ -252,10 +253,14 @@ def material_candidate(path, folder):
 def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None):
     folders = [delivery_folder(repo, ref, data, left, head, tip) for ref in (base, tip)]
     if folders[0][0] != folders[1][0]:
-        fail('材料区间夹带其他文件', left=left, head=head, commit=tip, reason='delivery_dir',
-             next_action='核对交付身份与目录后重验')
+        archived = archive_paths(repo, base, tip, data)
+        if archived is None:
+            fail('材料区间夹带其他文件', left=left, head=head, commit=tip, reason='delivery_dir',
+                 next_action='核对交付身份与目录后重验')
+        if path in archived:
+            return True
     folder = folders[0][0]
-    if not material_candidate(path, folder):
+    if not material_candidate(path, folder) and not release_material(repo, base, path, row, folders[0][1], folder):
         return False
     if testing_page(path):
         check_config(repo, base, tip, path, row, left, head)
@@ -283,12 +288,16 @@ def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     all_changes = changes(repo, {tip for tip, _ in commits}) if commits else {}
     for tip, base in commits:
         items = all_changes.get(tip, {})
-        for path in config_paths(items):
+        configs = config_paths(items)
+        archived = (archive_paths(repo, base, tip, data) or ()) if MANIFEST in configs else ()
+        for path in configs:
+            if path in archived:
+                continue
             # 普通测试页在逐项证明中核对。已审路径也不能绕过配置检查。
             if not testing_page(path) or (tip, path) in reviewed:
                 check_config(repo, base, tip, path, items[path], left, head)
         for path in sorted(items):
-            if (tip, path) in reviewed:
+            if (tip, path) in reviewed or path in archived:
                 continue
             if not proven_material(repo, base, tip, path, items[path], data, left, head, proofs=proofs):
                 fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='foreign',

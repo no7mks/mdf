@@ -255,18 +255,21 @@ def repair_parent(repo, folder, data, *, first=True):
     return parent, report
 
 
-def closing_paths(repo):
+def closing_paths(repo, ref=None):
     from mdf_core.lifecycle.delivery_state import locate
     session = current_session(repo)
-    located = session.live_locate(lambda: locate(repo), consumer='closing_paths')[0] if session is not None else locate(repo)[0]
+    located, data = session.live_locate(lambda: locate(repo), consumer='closing_paths') if session is not None else locate(repo)
     folder = located.relative_to(repo)
+    if ref and folder.parts[1] != 'unreleased':
+        # 归档后回放归档前的窗口，沿用当时的材料目录。
+        folder = Path(attempt.delivery_at(repo, ref, data)[0])
     return {(folder / name).as_posix() for name in ('code-review.md', 'objectives.md')}
 
 
 def closing_only(repo, left, head):
     from .materials import commits_between
     from mdf_core.lifecycle.incremental_plan import rule_paths
-    allowed = closing_paths(repo)
+    allowed = closing_paths(repo, head)
     return (ancestor(repo, left, head) and changed_paths(repo, left, head) <= allowed
             and all(changed_paths(repo, base, tip) <= allowed - rule_paths(repo, base) - rule_paths(repo, tip)
                     for tip, base in commits_between(repo, left, head)))
@@ -313,7 +316,7 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
     require(left == repair['left'] and left != tip and ancestor(repo, left, tip), '修复窗端点不符')
     require(not rule_changes(repo, left, tip, False), '修复窗规则变化')
     touched = changed_paths(repo, left, tip)
-    closing = closing_paths(repo)
+    closing = closing_paths(repo, tip)
 
     def check(items, steps=()):
         related = related_paths(repo, record, report, items, moves) | extra
