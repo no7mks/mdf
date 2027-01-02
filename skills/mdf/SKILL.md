@@ -21,7 +21,7 @@ If the project does not specify a language, use `zh-CN`.
 
 | Name | Use when | File |
 | --- | --- | --- |
-| `init` | Set up MDF in a repository. | Not available |
+| `init` | Set up MDF in a repository. | [init](intents/init.md) |
 | `rfc` | Clarify a requirement for human confirmation. | Not available |
 | `review` | Review a change independently. | Not available |
 | `verify` | Verify a change. | Not available |
@@ -37,6 +37,7 @@ If the project does not specify a language, use `zh-CN`.
 | Name | Use when | File |
 | --- | --- | --- |
 | `github-flow` | Work with Git and GitHub. | Not available |
+| `project` | Read or check project files and capabilities. | [project](references/project.md) |
 
 ## Guidelines
 

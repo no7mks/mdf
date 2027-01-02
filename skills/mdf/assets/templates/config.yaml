@@ -1,0 +1,15 @@
+language: zh-CN
+# true leaves merges to IG, GitHub, or a person, and false lets MDF manage them.
+merge_managed_externally: true
+
+capabilities:
+  build:
+    missing: "No build command exists yet. Delivery cannot confirm that artifacts build."
+  lint:
+    missing: "No lint command exists yet. Delivery cannot confirm that static rules hold."
+  quick:
+    missing: "No quick tests exist yet. Development has no early regression check."
+  smoke:
+    missing: "No smoke tests exist yet. Delivery has no basic regression check."
+  release:
+    missing: "No release tests exist yet. A release has no release verification."
