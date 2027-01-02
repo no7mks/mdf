@@ -11,6 +11,10 @@
 - 直接用 `git` 和 `gh`。禁止在本仓运行 v3/v4 的 `$mdf`。
 - 本仓 PR 不跑 GitHub CI。普通 PR 转 Ready 即自动合入。
 - 这些做法不适用于下游项目、试验仓或候选包发布。不要将它们写入 `skills/`。
+- 将产品 Skill 放在 `skills/`。
+- 将本仓维护工具和自检入口放在 `scripts/`。
+- 将本仓自动化测试放在 `tests/`。
+- 分发 Skill 时排除 `scripts/` 和 `tests/`。
 - 不改 `master`、`v4` 或仓库级设置。
 - `S18` 前不推 Tag、不建 Release。`D3` 批准切换前不得抢占 GitHub `Latest`。
 
