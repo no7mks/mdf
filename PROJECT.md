@@ -12,12 +12,14 @@
 
 | 位置 | 用途 |
 | --- | --- |
-| [skills/mdf/SKILL.md](skills/mdf/SKILL.md) | 分发给用户的英文 Skill 入口和路由表 |
+| `skills/` | 分发给用户的 Skill |
+| [skills/mdf/SKILL.md](skills/mdf/SKILL.md) | 英文 Skill 入口和路由表 |
 | `skills/mdf/intents/` | 按任务加载的 Intent |
 | `skills/mdf/references/` | Intent 引用的操作资料 |
 | `skills/mdf/guidelines/` | 通用要求和 Review 指引 |
 | `skills/mdf/assets/templates/` | 面向下游项目的模板 |
-| `scripts/` | 仅供本仓维护的工具，不随 Skill 分发 |
+| `scripts/` | 本仓维护工具和统一自检入口，不随 Skill 分发 |
+| `tests/` | 本仓自动化测试，不随 Skill 分发 |
 | `.github/workflows/` | GitHub Actions workflow |
 | `.logs/` | 当前 worktree 的本地日志，Git 忽略此目录 |
 
@@ -44,6 +46,10 @@
   目标须存在且在仓内。Skill 的链接须留在 `skills/mdf/` 内。
 - 从 Skill 入口沿链接查找每份 Intent、Reference 和 Guideline。
   跳过 `skills/mdf/assets/` 内的死链与可达性检查。
+
+脚本还运行 `tests/test_git_flow.py`。
+测试在临时仓库中验证 Reference 的 Git 命令。
+要单独运行这组测试，执行 `python3 tests/test_git_flow.py`。
 
 脚本报告各项数量和 `path:line: message`。通过时返回 0，失败时返回 1。
 在 `.logs/check-<时间戳>.log` 查看 HEAD、工作区状态、检查结果和退出码。

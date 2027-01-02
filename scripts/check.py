@@ -159,11 +159,11 @@ except subprocess.CalledProcessError:
 state = "dirty" if git("status", "--porcelain") else "clean"
 counts = check()
 flow = subprocess.run(
-    [sys.executable, "scripts/test_git_flow.py"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    [sys.executable, "tests/test_git_flow.py"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
 )
 counts.append(flow.stdout.rstrip())
 if flow.returncode:
-    error(Path("scripts/test_git_flow.py"), 1, f"Git Flow tests exited with {flow.returncode}")
+    error(Path("tests/test_git_flow.py"), 1, f"Git Flow tests exited with {flow.returncode}")
 code = int(bool(errors))
 log = Path(".logs") / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
 log.parent.mkdir(exist_ok=True)
