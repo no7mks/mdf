@@ -2,6 +2,8 @@
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -209,6 +211,94 @@ class GitFlow(unittest.TestCase):
         self.scope("resolve", REF=self.base, cwd=shallow, fail=True)
         self.assertEqual(self.example("scope-depth").stderr, "")
 
+    def test_pr_closure_queries(self):
+        text = (REFERENCES / "pr-observe.md").read_text()
+        for name, fields in (("view", {"title", "body", "headRefOid"}), ("closing", {"closingIssuesReferences"})):
+            line = re.search(rf"^# cmd: {name}\n(.+)$", text, re.M)[1]
+            args = shlex.split(line)
+            self.assertLessEqual(fields, set(args[args.index("--json") + 1].split(",")))
+
+    def test_partial_clone_local_reads(self):
+        self.assertIn("git version", self.cmd("local-git"))
+        tip = self.change("added")
+        self.git("push", "upstream", "trunk")
+        self.git("config", "uploadpack.allowFilter", "true", cwd=self.remote)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=self.remote)
+        partial = self.clone("partial", "--filter=blob:none", "--no-checkout")
+        trace = self.root / "trace"
+        trace.touch()
+        args = dict(cwd=partial, GIT_TRACE=trace, BASE=self.base, HEAD_SHA=tip, FILE="added")
+
+        def missing():
+            objects = self.git("rev-list", "--objects", "--all", "--missing=print", cwd=partial)
+            return {line[1:] for line in objects.splitlines() if line.startswith("?")}
+
+        before = missing()
+        self.assertIn(self.rev("HEAD:added"), before)
+        self.assertEqual(self.cmd("local-messages", **args), f"{tip} added")
+        later = self.change("later")
+        self.git("push", "upstream", "trunk")
+        self.cmd("local-messages", fail=True, **(args | {"HEAD_SHA": later}))
+        for command in ("net-diff", "read-file", "staged"):
+            self.cmd(command, fail=True, **args)
+            self.assertEqual(missing(), before)
+            self.assertNotIn("upload-pack", trace.read_text())
+
+        # Prove the remote works and the trace detects a real request.
+        self.assertIn("+added", self.git("diff", self.base, tip, **args))
+        self.assertIn("upload-pack", trace.read_text())
+        self.assertLess(missing(), before)
+        self.assertIn("+added", self.cmd("net-diff", **args))
+
+    def test_shell_examples(self):
+        text = (REFERENCES.parent / "intents/init.md").read_text()
+        variable, command = re.search(r"Set `(\w+)` to each safe target in turn\. Run `([^`]+)`", text).groups()
+        a = self.change("a")
+        self.git("switch", "-c", "side", self.base)
+        b = self.change("b")
+        tree = self.rev("HEAD^{tree}")
+        left = self.git("commit-tree", tree, "-p", a, "-p", b, "-m", "left")
+        right = self.git("commit-tree", tree, "-p", b, "-p", a, "-m", "right")
+        for shell in (["sh"], ["zsh", "-f"]):
+            if not shutil.which(shell[0]):
+                with self.subTest(shell=shell):
+                    self.skipTest(f"{shell[0]} unavailable")
+                continue
+            for name, code in (("cache", 0), ("loose", 1)):
+                with self.subTest(shell=shell, name=name):
+                    check = f'{variable}="$1"; {command}'
+                    p = self.execute([*shell, "-c", check, "init", name], fail=bool(code))
+                    self.assertEqual(p.returncode, code)
+            for target, code in ((a, 0), (right, 1)):
+                with self.subTest(shell=shell, target=target):
+                    p = self.execute([*shell, "-c", self.commands["branch-base"]],
+                                     TARGET_SHA=target, HEAD_SHA=left, fail=bool(code))
+                    self.assertEqual(p.returncode, code)
+                    self.assertEqual(p.stdout, "" if code else a + "\n")
+                    if code:
+                        self.assertIn("Multiple merge bases", p.stderr)
+
+    def test_squash_range_after_revert(self):
+        self.git("switch", "-c", "feature")
+        base = self.change("kept")
+        for message in ("ordinary", "Closes " + "#42"):
+            with self.subTest(message=message):
+                (self.repo / "fixed").write_text("temporary")
+                self.git("commit", "-am", message)
+                change = self.rev()
+                self.git("revert", "--no-edit", change)
+                old = self.rev()
+                self.cmd("push")
+                self.assertEqual(self.rev(f"{base}^{{tree}}"), self.rev("HEAD^{tree}"))
+                result = self.cmd("squash-range", BASE=base, OLD=old)
+                self.assertEqual(result, "Same tree\n" + self.cmd("local-messages", BASE=base, HEAD_SHA=old))
+                self.assertIn(f"{change} {message}", result)
+                self.cmd("source-preserved", VERIFIED=self.source(), BASE=base, fail=True)
+                self.assertEqual(self.rev(), old)
+                self.assertEqual(self.source(), old)
+                base = old
+        self.cmd("squash-range", BASE="missing", OLD=old, fail=True)
+
     def test_a07_isolation(self):
         (self.repo / "fixed").write_text("staged\n")
         self.git("add", "fixed")
@@ -239,6 +329,64 @@ class GitFlow(unittest.TestCase):
         self.assertEqual(state, [index, fetched, files])
         self.assertEqual(self.rev(), self.base)
 
+    def test_commit_staged_deletions_and_rename(self):
+        (self.repo / "dir").mkdir()
+        self.change("dir/one")
+        self.change("dir/two")
+        self.change("remove")
+        self.change("edit")
+        old = self.rev()
+        self.git("switch", "-c", "feature")
+        self.git("rm", "-r", "dir", "remove")
+        self.git("mv", "fixed", "renamed")
+        self.assertEqual(self.cmd("index").splitlines(), ["dir/one", "dir/two", "fixed", "remove", "renamed"])
+        (self.repo / "new").touch()
+        (self.repo / "edit").write_text("edited")
+        (self.repo / "other").touch()
+        self.git("add", "other")
+        other = self.rev(":other")
+        paths = self.root / "paths"
+        paths.write_bytes(b"dir\0remove\0fixed\0renamed\0new\0edit\0")
+        self.cmd("commit", PATHS_FILE=paths)
+        self.assertEqual(self.git("diff", "--no-renames", "--name-status", old, "HEAD").splitlines(),
+                         ["D\tdir/one", "D\tdir/two", "M\tedit", "D\tfixed", "A\tnew", "D\tremove", "A\trenamed"])
+        self.assertEqual(self.cmd("index"), "other")
+        self.assertEqual(self.rev(":other"), other)
+
+    def test_commit_retry_deletion(self):
+        self.git("switch", "-c", "feature")
+        (self.repo / "fixed").unlink()
+        paths = self.root / "paths"
+        paths.write_bytes(b"fixed\0")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("rejected", self.example("commit", PATHS_FILE=paths, fail=True).stderr)
+        self.assertEqual(self.cmd("index"), "fixed")
+        hook.unlink()
+        self.cmd("commit", PATHS_FILE=paths)
+        self.assertEqual(self.git("diff", "--name-status", self.base, "HEAD"), "D\tfixed")
+        self.assertEqual(self.cmd("index"), "")
+
+    def test_commit_preflight(self):
+        self.change("again")
+        old = self.rev()
+        self.git("switch", "-c", "feature")
+        self.git("rm", "--cached", "fixed")
+        self.git("rm", "again")
+        (self.repo / "again").touch()
+        (self.repo / "new").touch()
+        paths = self.root / "paths"
+        before = self.git("ls-files", "--stage")
+        for entry in (b"\0", b"typo\0", b"new", b"./fixed\0", b"again\0"):
+            with self.subTest(entry=entry):
+                paths.write_bytes(b"new\0" + entry)
+                result = self.example("commit", PATHS_FILE=paths, fail=True)
+                self.assertTrue(result.stderr)
+                self.assertEqual(self.git("ls-files", "--stage"), before)
+                self.assertEqual(self.rev(), old)
+
     def test_a08_integration(self):
         target = self.change("forward")
         self.git("switch", "-c", "feature", self.base)
@@ -250,6 +398,7 @@ class GitFlow(unittest.TestCase):
     def squash(self, base, old, target):
         before = self.rev(f"{old}^{{tree}}")
         self.assertIn(old, self.cmd("candidates", OLD=old, T=target))
+        self.assertEqual(self.cmd("squash-range", BASE=base, OLD=old), "Different trees")
         new = self.cmd("squash", OLD=old, BASE=base, T=target).splitlines()[-1]
         self.assertEqual(self.rev(), new)
         self.assertEqual(self.git("show", "-s", "--format=%P"), base)

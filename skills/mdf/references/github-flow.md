@@ -107,18 +107,45 @@ Inspect the index first. If it contains another task's changes, leave them intac
 
 ```sh
 # cmd: index
-git diff --cached --name-only
+git diff --cached --no-renames --name-only
 ```
 
 List only this task's exact file paths in `PATHS_FILE`, with a NUL after each path.
+Include both paths of each rename. For a deleted directory, include all its deleted files or the entire removed directory.
+Check the full list before staging. If a staged deletion still exists on disk, clarify the intended change first.
 Check all edits in those files. Never use an empty Commit as a placeholder.
 
 ```sh
 # cmd: commit
 (
-  test "$(git branch --show-current)" = "$BRANCH" &&
+  test -n "$BRANCH" && test "$(git branch --show-current)" = "$BRANCH" &&
   test -s "$PATHS_FILE" &&
-  git --literal-pathspecs add --pathspec-from-file="$PATHS_FILE" --pathspec-file-nul &&
+  add_list=$(mktemp) || exit 1
+  trap 'rm -f "$add_list"' EXIT
+  xargs -0 printf "%s\0" <"$PATHS_FILE" | cmp -s - "$PATHS_FILE" ||
+    { echo "Invalid NUL-separated path list." >&2; exit 1; }
+  xargs -0 sh -c '
+    for p do
+      test -n "$p" || { echo "Empty path." >&2; exit 1; }
+      if test -d "$p" && test ! -L "$p" &&
+         ! git rev-parse -q --verify ":${p#./}" >/dev/null; then
+        echo "List individual files in this directory: $p" >&2; exit 1
+      fi
+      indexed=$(git --literal-pathspecs ls-files -- "$p") || exit 1
+      if test -z "$indexed"; then
+        original=$(git --literal-pathspecs ls-tree --name-only HEAD -- "$p") || exit 1
+        if test ! -e "$p" && test ! -L "$p"; then
+          test -n "$original" || { echo "Unknown path: $p" >&2; exit 1; }
+          continue
+        fi
+        test -z "$original" ||
+          { echo "Staged deletion still present on disk: $p" >&2; exit 1; }
+      fi
+      printf "%s\0" "$p" || exit 1
+    done
+  ' sh <"$PATHS_FILE" >"$add_list" &&
+  { test ! -s "$add_list" ||
+    git --literal-pathspecs add --pathspec-from-file="$add_list" --pathspec-file-nul; } &&
   git --literal-pathspecs commit -F "$MSG_FILE" --pathspec-from-file="$PATHS_FILE" --pathspec-file-nul
 )
 ```
@@ -231,6 +258,30 @@ On the first-parent line, preserve the latest boundary, Merge Commit or Commit t
 Set `BASE` to that last preserved Commit. Preserve all its ancestors.
 Keep released and shared Commits intact. Author names alone cannot establish ownership.
 If fewer than two eligible ordinary Commits remain after `BASE`, skip Squash. Continue toward Ready.
+
+For two or more eligible Commits, compare the trees before planning a rewrite.
+If the trees match, inspect the full messages and the changes in the range.
+A Revert can cancel a change but leave an unintended Issue closure in history.
+
+```sh
+# cmd: squash-range
+(
+  base_tree=$(git rev-parse --verify "${BASE}^{tree}") &&
+  old_tree=$(git rev-parse --verify "${OLD}^{tree}") || exit 1
+  if test "$base_tree" = "$old_tree"; then
+    echo "Same tree"
+    git log --format='%H %B' "${BASE}..${OLD}" --
+  else
+    echo "Different trees"
+  fi
+)
+```
+
+- If the trees differ, follow the rewrite procedure below.
+- If the trees match, check for [unintended closure](delivery-context.md#prevent-unintended-issue-closure) and other history that must be removed.
+  If you cannot rule out a risk, keep the Draft. Report the blocker to the Owner. Do not rewrite history.
+  If the range is safe to keep, skip Squash. Record the reason in the Delivery Context.
+  Continue all other Ready checks, including closure checks for the entire PR.
 
 ### Verify the remote before the local rewrite
 

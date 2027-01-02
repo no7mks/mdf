@@ -81,7 +81,7 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
 2. If limited to local work, stop before Push. Report the Branch, results and missing remote authorization.
    Continue only authorized local work.
 3. With remote authorization and no existing PR, prepare an explicit title and [PR body](delivery-context.md#write-the-pr-body).
-   Check the body and Commit messages for closure. Push the first substantive Commit and immediately open a Draft.
+   Check the title, body and Commit messages for closure. Push the first substantive Commit and immediately open a Draft.
    If already pushed, check for an existing PR before completing any missing action.
    Do not wait for complete implementation, Review or smoke.
 4. If creation fails or the result is unclear, repeat `find-pr`. Match the Repo, source and Target.
@@ -90,7 +90,7 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
    If identity or state is unclear, pause Draft actions and investigate. Do not infer absence.
    Retry creation once only after confirming absence.
    If lookup or retry fails, report the known remote state and remaining work. Never duplicate the Commit.
-5. Once the Draft exists, check the actual body, Commit messages and closure links.
+5. Once the Draft exists, check the actual title, body, Commit messages and closure links.
    Post any pending no-Issue Design unchanged in its own Comment with the original evidence. No new approval is necessary.
    Start the [Delivery Context](delivery-context.md#maintain-the-delivery-context). Cite the effective decisions.
    Maintain both PR records as work proceeds. Append further work to this Branch.
@@ -143,8 +143,11 @@ Conversion to Draft proves prior Ready even without a Ready event. A forced upda
 - If the PR was never Ready and no Squash occurred, use [Squash once before the first Ready](github-flow.md#squash-once-before-the-first-ready).
   Preserve Merge Commits and their ancestors, shared history and others' work.
   With fewer than two eligible Commits, skip Squash and continue.
+  Otherwise run `squash-range` first. If the trees match, follow the history checks there.
+  For matching trees, keep the Draft and report any unresolved history risk to the Owner.
+  Only if that history is safe to keep, record why you skipped Squash and continue the remaining Ready checks.
 
-Check the proposed message for closure. Verify the remote tip and ownership, including any collaborator updates.
+For different trees, check the proposed message for closure. Verify the remote tip and ownership, including any collaborator updates.
 For unpublished changes only, use ordinary Push after Squash.
 To rewrite pushed history, satisfy all six conditions in the linked procedure before rewriting.
 Use the exact freshly verified remote tip as the lease. Never use a tracking ref as the expectation.
@@ -168,7 +171,7 @@ Reuse applicable conclusions for history-only changes.
    Commit and Push all intended changes and required fixes. Uncommitted or unpushed fixes cannot prove the remote Head works.
    After any Push, reread the PR. Confirm Review and verification still apply to its remote Head.
    Cover affected parts and gaps after any change.
-3. [Recheck closure](delivery-context.md#prevent-unintended-issue-closure), including manual links and the actual Squash message.
+3. [Recheck closure](delivery-context.md#prevent-unintended-issue-closure), including the current remote title, manual links and the actual Squash message.
    Confirm Ready authorization. If it is missing, report results and wait for that decision.
 4. When all conditions hold, immediately run [ready](github-flow.md#ready-and-merge).
    The command cannot bind the Head. Read back `view` and report any change of Head or Target. Reassess changed facts.

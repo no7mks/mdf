@@ -27,7 +27,7 @@ Apply the safeguards below throughout setup.
    git diff --name-status
    ```
 
-4. Set `path` to each safe target in turn. Run `git check-ignore -- "$path"`.
+4. Set `target_path` to each safe target in turn. Run `git check-ignore -- "$target_path"`.
    Exit 0 means Git ignores it. Exit 1 means no match.
    Investigate other errors before writing to that target.
 5. Compare the declarations with the project evidence. Use the Agent assessment in the Reference.
