@@ -24,7 +24,7 @@ If the project does not specify a language, use `zh-CN`.
 | `init` | Set up MDF in a repository. | [init](intents/init.md) |
 | `rfc` | Clarify a requirement for human confirmation. | Not available |
 | `review` | Review a change independently. | Not available |
-| `verify` | Verify a change. | Not available |
+| `verify` | Verify a change. | [verify](intents/verify.md) |
 | `deliver` | Deliver a confirmed requirement. | Not available |
 | `adhoc` | Handle work that the caller explicitly selects as adhoc. | Not available |
 | `fix` | Restore established behavior. | Not available |

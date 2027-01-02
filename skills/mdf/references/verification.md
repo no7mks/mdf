@@ -128,3 +128,81 @@ For other CI systems, use their native logs and results.
 4. Recover the original evidence from project, host or CI records.
 5. If you still cannot verify a result, repeat the relevant checks with complete Capture within your authority.
    Leave CI execution to the project. Never report PASS from fragments.
+
+## Judge the result
+
+Report FAIL if any of these conditions holds, even if the summary says the run passed.
+
+- The command fails or a hard timeout interrupts it.
+- The Runner report shows a failure, even with exit status zero.
+- A real engineering diagnostic occurs, even with exit status zero.
+
+Apply the same rules to evidence from a Reviewer.
+Include real Notice, Deprecated, Deprecation, Warning and Error messages from project code, tools and third-party dependencies.
+Check the source and context. Look for actual problems such as defects, deprecated usage, incompatibilities, security risks or configuration errors.
+Never suppress a diagnostic, lower its severity or remove a check to obtain PASS.
+
+Words alone cannot establish a diagnostic.
+For example, a download progress notice, sample string, expected assertion text or `0 warnings` may describe no problem.
+If the context confirms this, do not block the run on that text.
+
+### Skip and misleading success
+
+Trust a normal Runner report by default. Do not routinely request test lists, Case IDs or item-by-item reconciliation.
+Investigate only skips relevant to the goal. Check the reason and the behavior left untested.
+A justified exclusion of an inapplicable Case does not block verification. Never count a Skip as PASS.
+If the Runner skipped required behavior, verify it separately.
+
+Investigate suspicious success before accepting it. Examples include zero tests when you expected some, early exit,
+filters that exclude key scenarios and conflicting reports or output.
+
+1. Inspect the actual command, filters, logs and reports.
+2. Run omitted checks. Add missing tests within your authorization. Treat confirmed failures as FAIL.
+3. Until you resolve the discrepancy, do not rely on the success summary.
+
+Report PASS only for work that actually completed successfully with verifiable results and no outstanding diagnostics affecting it.
+
+## Handle failures
+
+A known bug, a prior failure on the baseline or an existing Issue grants no exemption.
+
+- Within your authorization, investigate, fix and verify again. You need no further approval for these actions.
+- For a failure outside your scope or an environment problem, report the facts, impact and conditions for continuing to the Owner.
+  Do not expand the change, skip the failure or retry indefinitely.
+- For a third-party diagnostic, check the project's use of the dependency first.
+  If no upstream fix exists or an upgrade or replacement exceeds your authority, retain FAIL.
+  Give the Owner the source, impact and available options.
+
+Before accepting an unresolved failure for delivery or release, obtain explicit Owner confirmation for that risk.
+Verify the source and scope of the decision. Neither `--yolo` nor an unverified claim of approval suffices.
+Even with confirmation, retain the FAIL or incomplete result and the scope of the decision.
+Never convert it to PASS or bypass a mandatory project condition.
+
+## Flaky Cases
+
+If the same Case sometimes fails and sometimes passes, find the cause first.
+A successful retry cannot cancel an unexplained failure.
+Fix product defects within your authority. Report environment problems to the Owner.
+If the Case itself is unstable, fix it when possible.
+
+Within your permission to edit tests, you may move the Case from `quick` or `smoke` to `release` only if all conditions hold.
+
+1. You ruled out product regressions and environment problems.
+2. You confirmed that the Case itself is unstable and you cannot fix it yet.
+3. You verified that the actual `release` command will still collect and run this Case after the change.
+   Check its filters, business Tags and Skip conditions. A collection list alone cannot establish execution.
+4. The move leaves no gap in required behavior for this change. Provide another check for any gap.
+
+If `release` is unavailable or would filter out or skip the Case, do not count the move as valid.
+If you cannot make a valid move, retain the failure and follow [Handle failures](#handle-failures).
+Before removing a Case from `release`, obtain Owner confirmation even with `--yolo`.
+This includes deletion, long-term Skip and exclusion by filters.
+
+After a move:
+
+- Explain the reason, impact and unresolved instability at handoff. The move does not give the Case a PASS.
+- Include Tag and configuration changes in the diff for applicable independent CR.
+- Verify the affected capabilities again. A new `smoke` run can pass for its adjusted scope.
+- If project CI `smoke` failed, local changes leave that result unchanged.
+  Judge CI again only after the project runs CI on a new object that includes the change.
+  Match the object and attempt as described in [CI logs](#ci-logs). Leave pushes and CI triggers to the caller and project.
