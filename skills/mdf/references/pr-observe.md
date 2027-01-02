@@ -13,7 +13,7 @@ The calling Intent decides what to investigate, fix or wait for.
 
 ```sh
 # cmd: view
-gh pr view "$PR" -R "$REPO" --json url,number,state,isDraft,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,mergeCommit,mergedAt,mergedBy,body
+gh pr view "$PR" -R "$REPO" --json url,number,state,isDraft,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,mergeCommit,mergedAt,mergedBy,title,body
 ```
 
 Match the source repository, Branch, Target and Head. Report the actual platform state.
@@ -94,7 +94,9 @@ gh pr view "$PR" -R "$REPO" --json closingIssuesReferences
 gh api --paginate "repos/${REPO}/pulls/${PR}/commits?per_page=100"
 ```
 
-Inspect the PR body and every Commit message, including the Squash message, for closing keywords.
+Read the current remote title and body with `view`. Check both for closing keywords.
+Even with no closure links, the title can enter the Merge Commit message and close an Issue.
+Inspect every Commit message, including the Squash message, for closing keywords.
 Check automatic closure links, including manual links in the interface. Ordinary references alone do not block delivery.
 The PR Commits endpoint returns at most 250 Commits. At the limit, check the full range with local Git history.
 Use `BASE` for the verified PR base SHA. If local objects are missing, report incomplete coverage.
@@ -105,4 +107,4 @@ git --no-optional-locks --no-lazy-fetch log --format='%H %B' "${BASE}..${HEAD_SH
 ```
 
 Before reporting, repeat `view`. If the Head changed, identify the old Head to which the results apply.
-Report any Target or state change as well. Hand the findings to the calling Intent.
+If the title or body changed, repeat the closure checks. Report any Target or state change as well. Hand the findings to the calling Intent.

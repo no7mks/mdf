@@ -79,8 +79,8 @@ PR order, a merged Head or a closed Issue alone cannot establish completion.
 If you cannot confirm completion, remove the closure risk. Report remaining work if the Issue closed in error.
 
 Check each proposed Commit message, including the Squash message, before writing it.
-Before creation, check the proposed PR body and all local Commit messages for closure.
-An ordinary PR title alone does not block delivery.
+Before creation, check the proposed PR title, body and all local Commit messages for closure.
+GitHub can copy the title into the Merge Commit message. That message can close an Issue on the default Branch.
 Check the actual PR at creation, before **every** transition to Ready, throughout Watch and immediately before initiating a merge.
 Reassess existing links when acceptance changes or another part loses its effect.
 
@@ -89,16 +89,18 @@ Complete all [closure checks](pr-observe.md#check-issue-closure), even after a w
 1. Check `closing` first, including links added manually in the interface.
    `closing` omits pagination details. If the list is truncated or coverage is uncertain, verify all links.
    Follow GraphQL `pageInfo` through the last page or use an independent, complete source.
-2. Even if the list is empty, read the current PR body with `view`.
+2. Even if the list is empty, read the current remote PR title and body with `view`.
    Check every Commit subject and body, including the Squash message.
    At the 250-Commit limit, use `local-messages` for the full verified range.
-3. In the body and messages, look for `close`, `fix` and `resolve` and their inflections followed by Issue references.
+3. In the title, body and messages, look for `close`, `fix` and `resolve` and their inflections followed by Issue references.
    Include case variants, optional colons and cross-repository references.
-   Subjects such as `fix: handle empty input` alone do not block delivery.
+   Titles and subjects such as `fix: handle empty input` alone do not block delivery.
 
 Correct risks within authorization. After each correction, reread the PR and repeat all checks.
 
-- Replace closing keywords with ordinary references in proposed text or with `edit-body` for an existing body.
+- Replace unintended closing statements with ordinary references before creation.
+- For an existing PR, correct the title with `gh pr edit "$PR" -R "$REPO" --title "$TITLE"`.
+  Use `edit-body` for the body.
 - For existing Commits, use a safe message in the [one permitted Squash](github-flow.md#squash-once-before-the-first-ready)
   only if it covers those Commits and all its conditions hold.
   Otherwise report the unresolved risk. Never amend, rebase or add another rewrite.
@@ -118,7 +120,8 @@ gh api graphql -f issue="$ISSUE_ID" -f pr="$PR_ID" \
 ```
 
 Record the risk and outcome in the Context. Avoid duplicate warnings for an unchanged risk.
-If risk remains or you cannot rule it out, block Ready and any merge by MDF.
+If risk remains or you cannot rule it out, do not mark the PR Ready.
+If the PR is still a Draft, keep it there. Block any merge by MDF.
 Report the blocker to the Owner unless already reported. This also applies to external merges.
 After the first Ready, never rewrite a Commit to remove a closing keyword.
 If the Issue closes before correction, check the whole requirement below.
