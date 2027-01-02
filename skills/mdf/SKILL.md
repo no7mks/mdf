@@ -40,6 +40,8 @@ If the project does not specify a language, use `zh-CN`.
 | `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
 | `pr-observe` | Observe a PR without changes. | [pr-observe](references/pr-observe.md) |
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
+| `requirement` | Classify input and verify authorization. | [requirement](references/requirement.md) |
+| `decision-versions` | Find, replace, or recover a FINAL or formal Design. | [decision-versions](references/decision-versions.md) |
 
 ## Guidelines
 
