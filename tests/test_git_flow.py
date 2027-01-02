@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -237,6 +238,34 @@ class GitFlow(unittest.TestCase):
         self.assertIn("upload-pack", trace.read_text())
         self.assertLess(missing(), before)
         self.assertIn("+added", self.cmd("net-diff", **args))
+
+    def test_shell_examples(self):
+        text = (REFERENCES.parent / "intents/init.md").read_text()
+        variable, command = re.search(r"Set `(\w+)` to each safe target in turn\. Run `([^`]+)`", text).groups()
+        a = self.change("a")
+        self.git("switch", "-c", "side", self.base)
+        b = self.change("b")
+        tree = self.rev("HEAD^{tree}")
+        left = self.git("commit-tree", tree, "-p", a, "-p", b, "-m", "left")
+        right = self.git("commit-tree", tree, "-p", b, "-p", a, "-m", "right")
+        for shell in (["sh"], ["zsh", "-f"]):
+            if not shutil.which(shell[0]):
+                with self.subTest(shell=shell):
+                    self.skipTest(f"{shell[0]} unavailable")
+                continue
+            for name, code in (("cache", 0), ("loose", 1)):
+                with self.subTest(shell=shell, name=name):
+                    check = f'{variable}="$1"; {command}'
+                    p = self.execute([*shell, "-c", check, "init", name], fail=bool(code))
+                    self.assertEqual(p.returncode, code)
+            for target, code in ((a, 0), (right, 1)):
+                with self.subTest(shell=shell, target=target):
+                    p = self.execute([*shell, "-c", self.commands["branch-base"]],
+                                     TARGET_SHA=target, HEAD_SHA=left, fail=bool(code))
+                    self.assertEqual(p.returncode, code)
+                    self.assertEqual(p.stdout, "" if code else a + "\n")
+                    if code:
+                        self.assertIn("Multiple merge bases", p.stderr)
 
     def test_a07_isolation(self):
         (self.repo / "fixed").write_text("staged\n")

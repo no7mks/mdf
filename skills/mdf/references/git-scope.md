@@ -85,9 +85,10 @@ Give the net diff when both trees are available.
 (
   bases=$(GIT_ALLOW_PROTOCOL= git --no-optional-locks --no-lazy-fetch merge-base --all "$TARGET_SHA" "$HEAD_SHA") ||
     { echo 'Cannot find a common ancestor.' >&2; exit 1; }
-  set -- $bases
-  test "$#" = 1 || { echo 'Multiple merge bases.' >&2; exit 1; }
-  printf '%s\n' "$1"
+  case "$bases" in
+    *[[:space:]]*) echo 'Multiple merge bases.' >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$bases"
 )
 ```
 
