@@ -164,6 +164,12 @@ flow = subprocess.run(
 counts.append(flow.stdout.rstrip())
 if flow.returncode:
     error(Path("tests/test_git_flow.py"), 1, f"Git Flow tests exited with {flow.returncode}")
+verification = subprocess.run(
+    [sys.executable, "tests/test_verification.py"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+)
+counts.append(verification.stdout.rstrip())
+if verification.returncode:
+    error(Path("tests/test_verification.py"), 1, f"Verification tests exited with {verification.returncode}")
 code = int(bool(errors))
 log = Path(".logs") / f"check-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
 log.parent.mkdir(exist_ok=True)

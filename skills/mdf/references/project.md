@@ -60,6 +60,7 @@ For each capability, use a mapping with exactly one of these keys. Give it a non
 Never count either placeholder as PASS.
 If a command has known limitations, record them in a nonblank `limits` string alongside `command`.
 Use the project language for `missing`, `not_applicable`, and `limits`.
+Use an optional [budget](verification.md#command-budgets) only alongside `command`.
 
 Reuse project scripts. Several capabilities can share a runner.
 Start all commands at the target worktree root, including Module commands.
@@ -148,6 +149,7 @@ Do not run project commands or judge the accuracy of documentation.
 3. Check that Repo `capabilities` contains all five required keys.
 4. Check every Repo and Module declaration. Require exactly one of `command`, `missing`, or `not_applicable` with a nonblank string.
    Reject nulls, bare scalars, and empty mappings. Allow `limits` only with `command` and a nonblank string.
+   If present, check the [budget](verification.md#command-budgets).
 5. If present, check that `language` is a nonblank string and `merge_managed_externally` is a boolean.
 6. Check the `modules` mapping and each entry against the Modules table.
    Require a nonempty `paths` list for each Module. Confirm that every listed path exists.

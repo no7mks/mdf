@@ -51,6 +51,10 @@
 测试在临时仓库中验证 Reference 的 Git 命令。
 要单独运行这组测试，执行 `python3 tests/test_git_flow.py`。
 
+脚本还运行 `tests/test_verification.py`。
+测试在临时目录中实跑 Verification Reference 的 Capture 命令。
+要单独运行这组测试，执行 `python3 tests/test_verification.py`。
+
 脚本报告各项数量和 `path:line: message`。通过时返回 0，失败时返回 1。
 在 `.logs/check-<时间戳>.log` 查看 HEAD、工作区状态、检查结果和退出码。
 脚本不检查排版和书写规则。新增检查时同时验证正常流程。
