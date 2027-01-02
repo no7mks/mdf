@@ -42,6 +42,21 @@ def historical_head(repo, metadata):
     return head
 
 
+def accepts_release_bump(repo, metadata, version, actual, minimum):
+    """只有已核实的同版本历史 tag 能证明较小的升级幅度已实际发布。"""
+    rank = {"patch": 1, "minor": 2, "major": 3}
+    if rank[actual] >= rank[minimum]:
+        return True
+    if (metadata.get("record_mode") != "post_hoc" or metadata.get("version") != version
+            or metadata.get("release_tag") != f"v{version}"):
+        return False
+    try:
+        historical_head(repo, metadata)
+    except (MDFError, TypeError, ValueError):
+        return False
+    return True
+
+
 def validate_record_mode(repo, metadata, root, rel, findings):
     mode = metadata.get("record_mode", "standard")
     if mode not in ("standard", "ledgerless", "post_hoc") or (not root and mode != "standard"):

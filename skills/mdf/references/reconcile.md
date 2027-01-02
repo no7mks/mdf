@@ -105,7 +105,10 @@ feature 可绑定一个在 source_head 与候选快照中均存在且 slug 相�
 已有快照覆盖的 commit 可列入 excluded_commits，并逐项说明所属 child；不能省略未说明的实现增量。
 
 finish 前再次核对记录 tree、CHANGELOG 章节及历史 tag 对象。未发布候选新增提交后必须重新 apply。
-release_notes 沿用 Keep a Changelog 类别，SemVer 按原规则校验。
+release_notes 沿用 Keep a Changelog 类别。新发布仍须满足 SemVer 的最低升级幅度。
+历史补账（`post_hoc`）若实际升级幅度不足，只有同版本 `vX.Y.Z` 标签指向记录的发布提交，
+且发布线和前版历史校验通过时，才按原版本记录。生成和复查时均核验来源。
+保留变更分类、破坏性标记、最低和实际升级幅度。版本仍须严格递增。
 
 evidence-file 与 fact 使用同一结构：
 
