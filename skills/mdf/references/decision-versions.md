@@ -41,8 +41,24 @@ Do not mark the old version or claim an update. When access returns, complete th
 | Failure | Effect |
 | --- | --- |
 | New FINAL | Do not start regular `deliver` against an unpublished FINAL. Never continue under withdrawn requirements. |
-| First or revised formal Design on an existing Issue or PR | Disclose the missing Comment and where it belongs. Post it there when access returns. Never apply the exception for work before a PR exists. A failed write alone does not revoke a verifiable decision. Check authority, Review, confirmation, and assumptions before dependent actions. |
-| Old version marker or reference update after successful publication | Wherever you can write, point to the effective version and identify the missing updates. Repair them when possible. A broken link alone does not invalidate a verifiable decision. |
+| First or revised formal Design on an existing Issue or PR | Follow the disclosure and recovery steps below. |
+| Old version marker or reference update after successful publication | Wherever you can write, point to the effective version and identify the missing updates. Repair them when possible. A missing marker or stale reference alone does not invalidate a verifiable decision. |
+
+### Formal Design pending on an existing Issue or PR
+
+For `adhoc` without an Issue or PR, publication normally waits until the Draft PR exists.
+If a write fails on an existing Issue or PR, report the failure immediately.
+
+1. Disclose the pending Comment in a discussion or handoff document that collaborators and successors can access.
+   Identify the target Issue or PR, the effective scope, and any differences from the previous version.
+   Point to the confirmed Design and its evidence. Never substitute the old version or a progress summary for that decision.
+2. Check implementation authorization, current assumptions, and any conflicting decisions.
+   Verify that collaborators and successors can check the independent Design Review and the Owner's confirmation of this version.
+3. If disclosure is complete and all checks hold, you may continue within authorization without waiting for publication or renewed approval.
+4. Otherwise, pause dependent actions, including high-risk changes. Recheck the evidence.
+   Complete any missing disclosure. Obtain any missing Review or confirmation. If uncertainty remains, ask the Owner.
+5. When access returns, post the complete Design as a separate Comment on the target.
+   Read it back before marking any old version or updating references.
 
 ## GitHub examples
 
@@ -85,7 +101,7 @@ To verify or edit a Comment, set `COMMENT_ID` to its ID. Read it again immediate
 gh api "repos/${REPO}/issues/comments/${COMMENT_ID}"
 ```
 
-Check the parent and current text. If either differs from your expectation, reassess before writing.
+Check the parent (for example, `issue_url`) and current text. If either differs from your expectation, reassess before writing.
 `PATCH` replaces the entire body. Include the full original text when adding a marker. Edit by ID only.
 
 ```sh
