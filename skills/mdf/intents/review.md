@@ -1,6 +1,7 @@
 # Independent Review
 
 Use this Intent for a standalone request or a Review during delivery.
+If IG calls this Intent, follow [Independent Review for IG](../references/ig-review.md) as a standalone request.
 A standalone Review grants no permission to modify, merge or release anything.
 If the caller requests only Test or Fact Review, answer only that question.
 Do not claim a complete business CR on that basis.
@@ -66,7 +67,7 @@ For any change, report deviations from the effective Design. Design approval doe
 If the confirmed Design must change, refer it back to the Design process.
 
 **Report real diagnostics immediately.** During CR, report any actual Notice, Deprecation, Warning or Error in existing evidence, including third-party diagnostics.
-Notify the lead Agent immediately. The lead Agent must send the evidence to verification for a FAIL result.
+Notify the lead Agent or caller immediately. The lead Agent must send the evidence to verification for a FAIL result.
 Do not wait for Test Review. Neither exit code zero nor a prior decision overrides the failure.
 Text such as `0 warnings` alone is no diagnostic.
 
@@ -88,6 +89,8 @@ Reviews and verification can differ in scope. Claim only the coverage each achie
 For a standalone request, return the results to the caller for any further decisions.
 
 ## Decide on findings
+
+To assess IG reports or identify the subject of an external result, use [Independent Review for IG](../references/ig-review.md).
 
 As the lead Agent, consolidate duplicate findings. Judge each by its evidence and consequences.
 Explain why you require a fix, reject a finding, defer it within your authority or need more evidence.
