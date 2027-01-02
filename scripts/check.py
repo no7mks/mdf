@@ -74,7 +74,7 @@ def prose(path, lines):
         elif match := FENCE.match(line):
             fence = match[1]
             start = number
-        elif not line.startswith(("    ", "\t")):
+        else:
             continue
         lines[number - 1] = ""
     if fence:
