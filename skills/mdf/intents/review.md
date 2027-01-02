@@ -10,6 +10,8 @@ Do not claim a complete business CR on that basis.
 As the lead Agent, obtain independent local CR for every business change.
 This includes `adhoc`, ports and rework, even with `--yolo`.
 For a port, include adaptations on the destination line.
+For an ordinary PR, complete the required local Review before you first mark it Ready.
+If earlier results or decisions exist, use [Recheck a change](../references/recheck.md) to prepare the request.
 
 1. Identify the subject, questions, reusable conclusions and open points.
 2. Select an independent Reviewer who did not write any of the content under review.
@@ -50,6 +52,7 @@ Limit your conclusions to what you actually examined at that time.
 
 After the author commits the changes, compare the actual delivery candidate with the work you reviewed.
 Reuse conclusions that still hold. Check differences and omissions, including earlier commits outside the `dirty` scope.
+To assess candidate changes and determine when to stop, follow [Recheck a change](../references/recheck.md).
 
 ## Examine the impact
 
@@ -58,6 +61,9 @@ Trace the effects to callers, data, tests and documentation, even across Module 
 For Module or capability declarations, read the [project Reference](../references/project.md).
 Use `paths`, `depends_on` and `docs` as clues. Never exclude a consumer because a declaration omits it.
 Even a one-line change to a shared default can affect many callers.
+
+For any change, report deviations from the effective Design. Design approval does not excuse implementation errors.
+If the confirmed Design must change, refer it back to the Design process.
 
 **Report real diagnostics immediately.** During CR, report any actual Notice, Deprecation, Warning or Error in existing evidence, including third-party diagnostics.
 Notify the lead Agent immediately. The lead Agent must send the evidence to verification for a FAIL result.
@@ -96,8 +102,10 @@ Never defer the following issues on your own to let delivery proceed.
 - A violation of a requirement that permits no waiver
 - A gap in required Review
 
-For each such problem except missing Review, require a fix and an independent recheck in this round.
 For missing Review, obtain independent coverage of the gap before proceeding.
+For the other problems, require a fix and an independent recheck in this round.
+Only if the Owner explicitly accepts a waivable risk for later action, follow that decision within its scope.
+On recheck, use [Recheck a change](../references/recheck.md) to decide whether earlier decisions still apply.
 Ask the Owner to decide on risks beyond your authority.
 Respect requirements that permit no waiver. Even after risk acceptance, keep failures visible as FAIL.
 
