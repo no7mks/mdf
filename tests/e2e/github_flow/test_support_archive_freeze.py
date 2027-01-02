@@ -100,10 +100,14 @@ def test_reviewed_hotfix_archive_freezes_and_merges(python_exe, tmp_path, slug):
 
 def test_archive_gap_rejects_smuggled_or_mismatched_changes(python_exe, tmp_path):
     _repo, _remote, work, change = prepare_hotfix(python_exe, tmp_path)
+    index = work / "docs/README.md"
+    append(index, "- [目标](../changes/unreleased/1.2.1/objectives.md)\n")
+    (locate(work)[0] / "rollout.md").write_text("# 上线\n")
     record_review(python_exe, work, tmp_path / "full")
     base = sha(work)
     consolidate_hotfix(python_exe, work, change)
     archived, data = sha(work), locate(work)[1]
+    assert f"(../{ARCHIVE}/objectives.md)" in index.read_text()
     passes = []
     for phase in ("A", "B"):
         with EvidenceSession(work, phase=phase) as session:
@@ -112,6 +116,20 @@ def test_archive_gap_rejects_smuggled_or_mismatched_changes(python_exe, tmp_path
     require_same_evidence(*passes)
     manifest, root = work / ".mdf/manifest.yaml", work / ARCHIVE
 
+    def amend():
+        git(work, "add", "--all")
+        git(work, "commit", "--amend", "--no-edit")
+
+    # 同一提交内润色 CHANGELOG 并修改其他允许材料。
+    replace(work / "CHANGELOG.md", "修复维护线超时", "修复维护线请求超时")
+    for name in ("delivery-summary.md", "fact-audit.md", "verification-report.json", "rollout.md"):
+        append(root / name, "\n")
+    append(work / ".mdf/evidence.lock", "\n")
+    append(work / "docs/system/overview.md", "\n已发布。\n")
+    append(work / "docs/proposals" / PRP_NAME, "\n已核对。\n")
+    amend()
+    material_gap(work, base, sha(work), data)
+
     def ledger():
         write_json(root / "delivery.json", {**read_json(root / "delivery.json"), "needs_design": True})
 
@@ -119,18 +137,20 @@ def test_archive_gap_rejects_smuggled_or_mismatched_changes(python_exe, tmp_path
         (lambda: append(manifest, "\ncloseout:\n  mode: pr\n  provider: github\n"), ("config", ".mdf/manifest.yaml")),
         (lambda: (root / "CHANGE.md").unlink(), ("config", ".mdf/manifest.yaml")),
         (lambda: replace(root / "CHANGE.md", 'previous_version: "1.2.0"', 'previous_version: "1.1.0"'), ("config", ".mdf/manifest.yaml")),
-        (lambda: git(work, "checkout", base, "--", "CHANGELOG.md"), ("config", ".mdf/manifest.yaml")),
+        (lambda: replace(root / "CHANGE.md", "source_branch: hotfix/1.2.1", "source_branch: hotfix/other"), ("config", ".mdf/manifest.yaml")),
+        (lambda: replace(manifest, '"1.2.1"', '"1.2.2"'), ("config", ".mdf/manifest.yaml")),
         (ledger, ("config", ".mdf/manifest.yaml")),
         (lambda: append(work / "src/fix.py", "extra = 1\n"), ("foreign", "src/fix.py")),
         (lambda: append(work / "tests/test_extra.py", "extra = 1\n"), ("foreign", "tests/test_extra.py")),
         (lambda: append(root / "extra.md", "夹带\n"), ("foreign", f"{ARCHIVE}/extra.md")),
-        (lambda: append(root / "verification-report.json", "\n"), ("foreign", f"{ARCHIVE}/verification-report.json")),
+        (lambda: append(work / "changes/1.1.0/CHANGE.md", "夹带\n"), ("foreign", "changes/1.1.0/CHANGE.md")),
+        (lambda: append(index, "夹带\n"), ("foreign", "docs/README.md")),
+        (lambda: append(work / "AGENTS.md", "夹带\n"), ("foreign", "AGENTS.md")),
     ]
     for mutate, expected in cases:
         git(work, "reset", "--hard", archived)
         mutate()
-        git(work, "add", "--all")
-        git(work, "commit", "--amend", "--no-edit")
+        amend()
         assert rejected(work, base) == expected
 
     git(work, "reset", "--hard", archived)

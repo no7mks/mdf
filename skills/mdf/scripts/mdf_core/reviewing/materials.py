@@ -254,10 +254,11 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
     folders = [delivery_folder(repo, ref, data, left, head, tip) for ref in (base, tip)]
     if folders[0][0] != folders[1][0]:
         archived = archive_paths(repo, base, tip, data)
-        if archived is not None:
-            return path in archived
-        fail('材料区间夹带其他文件', left=left, head=head, commit=tip, reason='delivery_dir',
-             next_action='核对交付身份与目录后重验')
+        if archived is None:
+            fail('材料区间夹带其他文件', left=left, head=head, commit=tip, reason='delivery_dir',
+                 next_action='核对交付身份与目录后重验')
+        if path in archived:
+            return True
     folder = folders[0][0]
     if not material_candidate(path, folder) and not release_material(repo, base, path, row, folders[0][1], folder):
         return False
