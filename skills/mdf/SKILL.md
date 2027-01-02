@@ -42,6 +42,7 @@ If the project does not specify a language, use `zh-CN`.
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
 | `review-shards` | Split a large review or test a disputed assumption. | [review-shards](references/review-shards.md) |
 | `verification` | Capture and judge verification results. | [verification](references/verification.md) |
+| `coverage` | Configure and judge Coverage thresholds. | [coverage](references/coverage.md) |
 | `requirement` | Classify input and verify authorization. | [requirement](references/requirement.md) |
 | `design` | Decide on and record a formal Design. | [design](references/design.md) |
 | `decision-versions` | Find, replace, or recover a FINAL or formal Design. | [decision-versions](references/decision-versions.md) |
