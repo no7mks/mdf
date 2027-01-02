@@ -46,3 +46,4 @@ If the project does not specify a language, use `zh-CN`.
 | Name | Use when | File |
 | --- | --- | --- |
 | `general` | Start any MDF task. | [general](guidelines/general.md) |
+| `review` | Choose review angles for a change. | [review](guidelines/review.md) |
