@@ -38,9 +38,9 @@ If mainline already contains the verified fix, use that source without another P
 
 1. [Identify the work](github-flow.md#identify-the-work). Match the Repo, remotes, source, Target, Worktree and existing PRs.
    For new work, isolate a temporary Branch and Worktree from the verified Target.
-   If local work cannot use remote access, use a verified local Target and report the baseline.
+   For local-only work without remote access, use a verified local Target and report the baseline.
    Defer unavailable remote checks. Verify the remote and existing PRs before any Push.
-2. For existing work, confirm ownership. Check Git history, the [actual PR](pr-observe.md#identify-the-candidate), body and Delivery Context.
+2. For existing work, confirm ownership. Check Git history, the [actual PR](pr-observe.md#identify-the-candidate), body and [Delivery Context](delivery-context.md).
    If it is Ready, closed or merged, report the state and hand off. Do not continue Draft development.
    If closure is at risk, follow the [urgent correction rules](delivery-context.md#prevent-unintended-issue-closure).
 3. Read the [project rules and configuration](project.md) in the selected Worktree.
@@ -50,7 +50,7 @@ If mainline already contains the verified fix, use that source without another P
 
 Assess [Design risk](design.md) before implementation and whenever new evidence appears.
 For high risk or an Owner request, obtain independent Design Review and Owner confirmation before the affected action.
-This includes repairs. Reuse an approved Design if its scope and assumptions still hold.
+This includes repairs. Check [decision versions](decision-versions.md). Reuse an approved Design if its scope and assumptions still hold.
 If risk emerges later, preserve work and pause affected implementation and Ready.
 Explain the gap. Complete the missing Review and confirmation. Recheck existing work against the decision.
 
@@ -78,8 +78,9 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
 1. Commit only this task's changes. If nothing substantive changed, do not create an empty Commit.
 2. If limited to local work, stop before Push. Report the Branch, results and missing remote authorization.
    Continue only authorized local work.
-3. With remote authorization, prepare an explicit title and [PR body](delivery-context.md#write-the-pr-body).
+3. With remote authorization and no existing PR, prepare an explicit title and [PR body](delivery-context.md#write-the-pr-body).
    Check both and the Commit messages. Push the first substantive Commit and immediately open a Draft.
+   If already pushed, check for an existing PR before completing any missing action.
    Do not wait for complete implementation, Review or smoke.
 4. If creation fails or times out, repeat `find-pr`. Match the Repo, source and Target across existing PRs.
    Resume the matching Draft. Retry creation once only after confirming absence.
@@ -88,7 +89,7 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
    Post any pending no-Issue Design unchanged in its own Comment with the original evidence. No new approval is necessary.
    Start the [Delivery Context](delivery-context.md#maintain-the-delivery-context). Cite the effective decisions.
    Maintain both PR records as work proceeds. Append further work to this Branch.
-   If you found an existing Draft, apply the same checks and complete only missing writes.
+   For an existing Draft, skip creation. Apply the same checks and complete only missing writes.
 
 ## Check readiness
 
@@ -167,7 +168,8 @@ Reuse applicable conclusions for history-only changes.
 4. When all conditions hold, immediately run [ready](github-flow.md#ready-and-merge).
    The command cannot bind the Head. Read back `view` and report any change of Head or Target. Reassess changed facts.
 
-If the request fails or times out, check the original PR state, timeline, Context and Git history again.
+If the request fails, times out or returns an unclear result, recheck the original PR.
+Compare its state, timeline, Context and Git history again.
 If already Ready, do not repeat the action. If still Draft, determine whether it was ever Ready.
 Resolve uncertainty first. Repeat the readiness checks and perform only missing actions. Never repeat a completed Squash.
 Record confirmed Ready in the Context.
