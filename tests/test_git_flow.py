@@ -639,6 +639,81 @@ class GitFlow(unittest.TestCase):
         self.assertEqual(self.git("show", "HEAD:staged"), "resolved")
         self.assertEqual(self.git("status", "--porcelain"), "?? unrelated")
 
+    def test_conclude_validates_all_paths_before_staging(self):
+        self.change("skip")
+        self.change("assume")
+        base = self.change("helper.py")
+        target = self.change("fixed", "target")
+        self.git("switch", "-c", "feature", base)
+        head = self.change("fixed", "feature")
+        self.cmd("integrate", T=target, fail=True)
+        (self.repo / "fixed").write_text("resolved\n")
+        (self.repo / "helper.py").write_text("staged\n")
+        self.git("add", "helper.py")
+        (self.repo / "helper.py").write_text("edited\n")
+        self.git("update-index", "--skip-worktree", "skip")
+        self.git("update-index", "--assume-unchanged", "assume")
+        (self.repo / "assume").write_text("private\n")
+        paths = self.root / "paths"
+
+        def reject(path):
+            paths.write_bytes(b"fixed\0" + path + b"\0")
+            before = self.snapshot(self.repo)
+            flags = self.git("ls-files", "-v")
+            self.cmd("conclude", PATHS_FILE=paths, T=target, fail=True)
+            self.assertEqual(self.snapshot(self.repo), before)
+            self.assertEqual(self.git("ls-files", "-v"), flags)
+            self.assertEqual(self.rev(), head)
+            self.assertEqual(self.rev("MERGE_HEAD"), target)
+
+        reject(b"skip")
+        (self.repo / "skip").write_text("private\n")
+        reject(b"skip")
+        reject(b"assume")
+        reject(b"hepler.py")
+        reject(b"")
+        reject(b".")
+        paths.write_bytes(b"fixed\0helper.py\0")
+        self.cmd("conclude", PATHS_FILE=paths, T=target)
+        self.assertEqual(self.git("show", "HEAD:helper.py"), "edited")
+        for path, flag in (("skip", "S"), ("assume", "h")):
+            self.assertEqual(self.git("ls-files", "-v", "--", path), f"{flag} {path}")
+            self.assertEqual(self.git("show", f"HEAD:{path}"), path)
+            self.assertEqual((self.repo / path).read_text(), "private\n")
+
+    def stage_conflict_deletion(self):
+        base = self.change("helper")
+        target = self.change("fixed", "target")
+        self.git("switch", "-c", "feature", base)
+        self.git("rm", "fixed")
+        self.git("commit", "-m", "remove")
+        self.cmd("integrate", T=target, fail=True)
+        self.git("rm", "fixed")
+        return target
+
+    def test_conclude_exact_paths_and_staged_deletion(self):
+        name = "-[1] space\nfile"
+        (self.repo / name).write_text("base\n")
+        target = self.stage_conflict_deletion()
+        (self.repo / "helper").write_text("unstaged\n")
+        (self.repo / name).write_text("edited\n")
+        paths = self.root / "paths"
+        paths.write_bytes(b"fixed\0" + os.fsencode(name) + b"\0")
+        self.cmd("conclude", PATHS_FILE=paths, T=target)
+        self.assertEqual(self.git("ls-tree", "HEAD", "fixed"), "")
+        self.assertEqual(self.git("show", "HEAD:" + name), "edited")
+        self.assertEqual(self.git("show", "HEAD:helper"), "helper")
+        self.assertEqual((self.repo / "helper").read_text(), "unstaged\n")
+
+    def test_conclude_only_staged_deletion(self):
+        target = self.stage_conflict_deletion()
+        (self.repo / "helper").write_text("unstaged\n")
+        paths = self.root / "paths"
+        paths.write_bytes(b"fixed\0")
+        self.cmd("conclude", PATHS_FILE=paths, T=target)
+        self.assertEqual(self.git("ls-tree", "HEAD", "fixed"), "")
+        self.assertEqual(self.git("status", "--porcelain"), " M helper")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

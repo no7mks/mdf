@@ -166,8 +166,11 @@ Resolve conflicts within scope. Check the resulting content and reassess Review 
 ```
 
 If `integrate` stops for conflicts, verify that this merge belongs to the task.
-List only the exact resolved paths in a nonempty, NUL-delimited `PATHS_FILE`. Include resolutions already staged, even deletions.
+List only the exact resolved paths in a nonempty `PATHS_FILE`. End each path with NUL.
+Include resolutions already staged, even deletions.
 Check each listed path for unrelated edits. This block updates tracked paths only.
+It checks the entire list before staging. It skips verified deletions already in the index.
+If a listed path has `skip-worktree` or `assume-unchanged`, stop. Preserve the flags and investigate.
 Check the message in `MSG_FILE` for unintended Issue closure.
 Inspect all staged changes, including automatic resolutions. This block commits the **entire index**.
 If unrelated work is present or the resolution exceeds scope, stop and report the blocker.
@@ -175,10 +178,34 @@ If unrelated work is present or the resolution exceeds scope, stop and report th
 ```sh
 # cmd: conclude
 (
+  test -n "$BRANCH" &&
   test "$(git branch --show-current)" = "$BRANCH" &&
   test -n "$T" && test "$(git rev-parse --verify MERGE_HEAD)" = "$T" &&
   test -s "$PATHS_FILE" &&
-  git update-index --remove -z --stdin <"$PATHS_FILE" &&
+  stage_list=$(mktemp) || exit 1
+  trap 'rm -f "$stage_list"' EXIT
+  # Some xargs implementations drop empty paths.
+  xargs -0 printf "%s\0" <"$PATHS_FILE" | cmp -s - "$PATHS_FILE" &&
+  xargs -0 sh -c '
+    for path do
+      path=${path#./}
+      flags=$(git --literal-pathspecs ls-files -v -- "$path") || exit 1
+      case "$flags" in
+        "H "*|"M "*)
+          for stage in 0 1 2 3; do
+            git rev-parse -q --verify ":$stage:$path" >/dev/null && break
+          done || exit 1
+          printf "%s\0" "$path" || exit 1 ;;
+        "")
+          test ! -e "$path" && test ! -L "$path" &&
+          { test "$(git cat-file -t "HEAD:$path" 2>/dev/null)" = blob ||
+            test "$(git cat-file -t "MERGE_HEAD:$path" 2>/dev/null)" = blob; } || exit 1 ;;
+        *) exit 1 ;;
+      esac
+    done
+  ' sh <"$PATHS_FILE" >"$stage_list" &&
+  { test ! -s "$stage_list" ||
+    git --literal-pathspecs add -u --pathspec-from-file="$stage_list" --pathspec-file-nul; } &&
   unmerged=$(git diff --name-only --diff-filter=U) && test -z "$unmerged" &&
   git commit -F "$MSG_FILE"
 )
