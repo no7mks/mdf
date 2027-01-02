@@ -67,10 +67,10 @@ Use `paths`, `depends_on` and `docs` as clues. Never exclude a consumer because 
 Even a one-line change to a shared default can affect many callers.
 
 For any change, report deviations from the effective Design. Design approval does not excuse implementation errors.
-If the confirmed Design must change, refer it back to the Design process.
+If the confirmed Design must change, refer it back to the [Design process](../references/design.md).
 
 **Report real diagnostics immediately.** During CR, report any actual Notice, Deprecation, Warning or Error in existing evidence, including third-party diagnostics.
-Notify the lead Agent or caller immediately. The lead Agent must send the evidence to verification for a FAIL result.
+Notify the lead Agent or caller immediately. The lead Agent must send the evidence to [verification](../references/verification.md#judge-the-result) for a FAIL result.
 Do not wait for Test Review. Neither exit code zero nor a prior decision overrides the failure.
 Text such as `0 warnings` alone is no diagnostic.
 
@@ -131,7 +131,7 @@ For other findings, distinguish the following cases.
 As the lead Agent, use existing materials and plain language to verify candidate differences and the basis for decisions.
 Give the caller the actual coverage, decisions and reasons, unresolved issues and next actions.
 
-- For a PR, the delivery process retains this information in the Delivery Context.
+- For an ordinary PR, the lead Agent records this information in the [Delivery Context](../references/delivery-context.md#maintain-the-delivery-context).
 - For a maintenance line without a PR, use the existing Issue and release materials.
   If there is no Issue, use retrievable communications or release materials suitable for engineering handoff.
 

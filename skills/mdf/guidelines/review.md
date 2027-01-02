@@ -39,7 +39,7 @@ Disclose genuine missing or inapplicable capabilities. Neither counts as PASS or
 
 Report gaps to the lead Agent for correction.
 If existing tests cover the behavior, do not require a new case.
-Leave test selection, diagnostics, Coverage and failure handling to verification.
+Leave test selection, diagnostics, Coverage and failure handling to [verification](../intents/verify.md).
 
 ## Architecture
 
@@ -47,7 +47,7 @@ Look for changes across boundaries in responsibilities, dependency direction, sh
 For such changes, trace actual coupling and how failures spread.
 If boundaries stay the same, a directory move alone needs no Architecture Review.
 Report deviations from the effective Design.
-If a high-risk Design must change, ask the lead Agent to return to the Design process.
+If a high-risk Design must change, ask the lead Agent to return to the [Design process](../references/design.md).
 
 ## Performance
 
@@ -65,8 +65,8 @@ Use [Maintain and check facts](../references/fact.md) for routine checks and the
 
 Judge each subject independently.
 
-- During Design Review, look for missing acceptance criteria, counterexamples and risks in the proposed trade-offs.
-  The Design process determines when to request Review, which version applies and how the Owner confirms it.
+- During [Design Review](requirement-design-review.md), look for missing acceptance criteria, counterexamples and risks in the proposed trade-offs.
+  The [Design process](../references/design.md) determines when to request Review, which version applies and how the Owner confirms it.
 - When the release process calls for Release Review, examine the release as a whole.
   Check interactions across changes for Compatibility, Migration, Integration, Deployment and Completeness.
 

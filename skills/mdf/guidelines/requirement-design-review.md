@@ -44,3 +44,5 @@ Preferences alone do not block progress.
 The lead author answers each requirement finding. The lead Agent answers Design findings and explains each decision.
 Refer major trade-offs and substantive disagreements to the Owner.
 On another Review, check affected content, promised changes, and omissions. Reuse conclusions that still hold.
+For reuse, follow [Recheck a change](../references/recheck.md). For splitting or challenging assumptions, use [Review shards](../references/review-shards.md).
+A proposal alone requires no Git Scope.
