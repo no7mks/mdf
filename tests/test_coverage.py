@@ -128,7 +128,7 @@ class Coverage(unittest.TestCase):
                 self.check_both_levels({name: value}, f"coverage.{name}")
 
     def test_invalid_percentages(self):
-        values = (-1, 100.1, "80", "80%", True, None, float("nan"), float("inf"))
+        values = (-1, 100.1, "80", "80%", True, False, None, float("nan"), float("inf"), float("-inf"))
         for name, metric, value in product(SETS, METRICS, values):
             self.check_both_levels({name: {metric: value}}, f"coverage.{name}.{metric}")
 

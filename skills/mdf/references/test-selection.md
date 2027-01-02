@@ -79,7 +79,7 @@ Report local readiness separately. The project determines triggers, reruns and m
 ### Asynchronous runs
 
 A `workflow_dispatch` run on mainline can test a different Commit. A query by PR Head can miss it.
-Look for run links in checks and [PR feedback](pr-observe.md#read-feedback-and-events).
+Look for run links in checks. If a PR exists, also check [PR feedback](pr-observe.md#read-feedback-and-events).
 If necessary, set `REPO` to `owner/name` and `WORKFLOW` to the project workflow name, file or ID.
 
 ```sh
@@ -191,6 +191,7 @@ After publication, verify merge conflicts and interactions separately on the int
 
 Without a PR, check the actual triggers for the maintenance line in either Hotfix mode.
 Use the candidate Commit as `HEAD_SHA` in [Check CI](pr-observe.md#check-ci).
+Skip PR feedback queries. Find the run through Commit checks, handoff materials or [`dispatch-runs`](#asynchronous-runs).
 Follow [Judge project CI](#judge-project-ci) for the actual run, including asynchronous runs.
 
 - If only a push to `support` or a Tag push triggers CI, report when it has yet to run.
