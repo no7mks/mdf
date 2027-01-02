@@ -35,6 +35,7 @@ Use a single YAML mapping in each configuration file. Preserve unknown keys, inc
 | --- | --- |
 | `language` | Optional nonblank string. The default is `zh-CN`. |
 | `capabilities` | Required mapping with all five declarations below. |
+| `coverage` | Optional [Coverage thresholds](coverage.md#coverage-settings). |
 | `merge_managed_externally` | Optional boolean. The default is `true`. |
 
 `true` leaves merges to IG, GitHub, or a person, and `false` lets MDF manage them.
@@ -76,6 +77,7 @@ Use a mapping for each entry.
 | --- | --- |
 | `paths` | List one or more existing files or directories. |
 | `capabilities` | Optionally declare any subset of the five capabilities in the same format as Repo declarations. |
+| `coverage` | Optionally set [Coverage thresholds](coverage.md#coverage-settings) for this Module. |
 | `depends_on` | Optionally list the names of other Modules. |
 | `docs` | Optionally list paths to local documents. |
 
@@ -151,8 +153,10 @@ Do not run project commands or judge the accuracy of documentation.
    Reject nulls, bare scalars, and empty mappings. Allow `limits` only with `command` and a nonblank string.
    If present, check the [budget](verification.md#command-budgets).
 5. If present, check that `language` is a nonblank string and `merge_managed_externally` is a boolean.
+   If present, check the Repo [Coverage settings](coverage.md#coverage-settings).
 6. Check the `modules` mapping and each entry against the Modules table.
    Require a nonempty `paths` list for each Module. Confirm that every listed path exists.
+   If present, check each Module's [Coverage settings](coverage.md#coverage-settings).
 7. Check each `depends_on` name against `modules`. Confirm that each document in `docs` exists.
 
 Do not reject absent optional keys, unknown keys, dependency cycles, unassigned files, or incomplete dependencies.
