@@ -23,7 +23,7 @@ If the project does not specify a language, use `zh-CN`.
 | --- | --- | --- |
 | `init` | Set up MDF in a repository. | [init](intents/init.md) |
 | `rfc` | Clarify a requirement for human confirmation. | [rfc](intents/rfc.md) |
-| `review` | Review a change independently. | Not available |
+| `review` | Review a change independently. | [review](intents/review.md) |
 | `verify` | Verify a change. | Not available |
 | `deliver` | Deliver a confirmed requirement. | Not available |
 | `adhoc` | Handle work that the caller explicitly selects as adhoc. | Not available |
@@ -40,6 +40,7 @@ If the project does not specify a language, use `zh-CN`.
 | `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
 | `pr-observe` | Observe a PR without changes. | [pr-observe](references/pr-observe.md) |
 | `project` | Read or check project files and capabilities. | [project](references/project.md) |
+| `review-shards` | Split a large review or test a disputed assumption. | [review-shards](references/review-shards.md) |
 | `requirement` | Classify input and verify authorization. | [requirement](references/requirement.md) |
 | `design` | Decide on and record a formal Design. | [design](references/design.md) |
 | `decision-versions` | Find, replace, or recover a FINAL or formal Design. | [decision-versions](references/decision-versions.md) |
@@ -49,4 +50,5 @@ If the project does not specify a language, use `zh-CN`.
 | Name | Use when | File |
 | --- | --- | --- |
 | `general` | Start any MDF task. | [general](guidelines/general.md) |
+| `review` | Choose review angles for a change. | [review](guidelines/review.md) |
 | `requirement-design-review` | Review a requirement or Design independently. | [requirement-design-review](guidelines/requirement-design-review.md) |
