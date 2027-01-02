@@ -43,10 +43,27 @@ Use the [Comment commands](decision-versions.md#github-examples) with the PR num
 1. Read all Comment pages. Create a Comment only after you confirm that no Context exists.
 2. Before each edit, reread the same Comment by ID. Incorporate intervening updates. Edit by ID and verify the result.
    Never edit the last Comment by position.
-3. If a write times out, find the original Comment and check its contents before retrying.
-   If several Contexts exist, preserve all of them and report the conflict. Do not select by date or create another.
-4. If you cannot write, retain the evidence and report pending updates. Complete them when access returns.
-   A write failure alone does not invalidate verifiable results. Pause actions that depend on missing evidence.
+3. If the Context is missing, stale, duplicated or uncertain after a write, [recover it](#recover-the-delivery-context).
+
+## Recover the Delivery Context
+
+Use the [Comment commands](decision-versions.md#github-examples). Read all pages before creating a replacement or retrying an uncertain write.
+Find the original by ID or content. Compare it with Git, reports and discussions.
+Update the original in place. Only after confirming its absence, reconstruct one Context and identify gaps.
+
+If several Comments serve as the Context:
+
+1. Read each in full. Select one to maintain based on content, existing links and edit access.
+   Never select by date alone.
+2. Combine verified information from all copies. Preserve collaborators' evidence, decision premises, promised fixes and open items.
+   Check conflicts against original evidence. Mark unresolved points for investigation. Pause actions that depend on them.
+3. Reread the Comments before editing. Incorporate concurrent changes. Write and verify the combined Context first.
+4. Add a link to it at the top of each duplicate. Keep the original text.
+   If you cannot edit a duplicate, identify both Comments in the effective Context or another writable location.
+5. Maintain only the effective Context. Follow the links on recovery. Incorporate any later contributions to the duplicates.
+
+If you cannot write, give the caller the verified facts and pending updates. Complete the updates when access returns.
+Formatting or temporary write failures alone do not invalidate verifiable results.
 
 ## Prevent unintended Issue closure
 
@@ -59,7 +76,12 @@ If you cannot confirm completion, remove the closure risk. Report remaining work
 Check each proposed Commit message, including the Squash message, before writing it.
 Before creation, check the proposed PR body and all local Commit messages for closure.
 An ordinary PR title alone does not block delivery.
-As soon as the PR exists and before **every** transition to Ready, check the following on the actual PR.
+Check the actual PR at creation, before **every** transition to Ready, throughout Watch and immediately before initiating a merge.
+Reassess existing links when acceptance changes or another part loses its effect.
+
+**On finding a risk after Ready or during Watch, warn the Owner immediately.**
+Explain that an external merge can happen at any time. Mention active auto-merge if present.
+Do not wait for a merge or initiate one. Correct the risk within authorization.
 
 1. Read the current body with `view`. Inspect [messages and closure links](pr-observe.md#check-issue-closure).
    Check every Commit subject and body, including the Squash message.
@@ -93,7 +115,41 @@ gh api graphql -f issue="$ISSUE_ID" -f pr="$PR_ID" \
   -f query='mutation($issue:ID!,$pr:ID!){removeCloseIssueReferences(input:{issueId:$issue,pullRequestIds:[$pr]}){clientMutationId}}'
 ```
 
-If risk remains or you cannot rule it out, keep the Draft and report to the Owner.
-This also applies to external merges.
-If the PR is already Ready, warn the Owner immediately that an external merge can happen at any time.
-Correct the risk within authorization. Do not initiate a merge.
+Record the risk and outcome in the Context. If risk remains or you cannot rule it out, alert the Owner.
+Block Ready and any merge by MDF, even if another party manages the merge.
+After the first Ready, never rewrite a Commit to remove a closing keyword.
+If the Issue closes before correction, check the whole requirement below.
+
+## Close a completed Issue
+
+After inclusion, report remaining acceptance work even if there is no Issue.
+For each related Issue, verify its Repo, number, type and current state with the [Issue commands](decision-versions.md#github-examples).
+
+1. Read all acceptance criteria in the [effective FINAL](decision-versions.md#find-the-effective-decision).
+   For `adhoc` or `fix` without a FINAL, use the verified requirements for that Issue.
+2. Locate each part through the Issue, PR bodies and Contexts.
+   Use [timeline](pr-observe.md#read-feedback-and-events) with the Issue number to find cross-references. Treat them as leads.
+3. For each contributing PR, [verify inclusion](github-flow.md#verify-inclusion) on the correct Target.
+   Inspect subsequent [history and net changes](git-scope.md#report-net-changes-and-history-separately), PR references and actual behavior at `T`.
+   A Revert preserves ancestry. Check partial or unnamed reversals, regressions and later restorations.
+4. Account for undelivered parts, missing evidence and known defects. Reuse applicable evidence.
+
+Only if the whole requirement holds, check project rules, authorization and actual permissions for closure.
+Use existing verified authority without asking again. Do not infer Issue authority from `--yolo` alone.
+If permitted, close the open Issue. Otherwise report that it qualifies for closure.
+
+If acceptance is incomplete or uncertain, keep the Issue open. Report what remains.
+For accidental closure, reopen within project rules, authorization and permissions. Otherwise ask the Owner to intervene.
+Respect deliberate closure for other reasons. Report any discrepancy.
+
+Set `REPO` and `ISSUE` for the verified Issue. Reread after each operation and before any retry.
+
+```sh
+# cmd: close-issue
+gh issue close "$ISSUE" -R "$REPO" --reason completed
+```
+
+```sh
+# cmd: reopen-issue
+gh issue reopen "$ISSUE" -R "$REPO"
+```
