@@ -73,7 +73,7 @@ Report local readiness separately. The project determines triggers, reruns and m
    Accept that object if the project requires that merge result and it includes the current Head.
 4. Read the complete [CI logs](verification.md#ci-logs) and reports for the matching attempt.
    [Judge the result](verification.md#judge-the-result), including diagnostics and applicable [Coverage](coverage.md#judge-coverage).
-   Investigate previous failures across attempts. A successful retry cannot clear an unexplained failure.
+   If a retry follows a failure, inspect the logs for both attempts. Success cannot clear an unexplained failure.
    Apply [failure handling](verification.md#handle-failures) and the [Flaky Case rules](verification.md#flaky-cases).
 
 ### Asynchronous runs
@@ -163,7 +163,8 @@ Leave release operations to the caller.
 
 Urgency, previous approval and `--yolo` do not authorize `--quick`.
 If you cannot verify authorization, report gaps against full mode.
-Only an authorized `--quick` Hotfix can omit independent Release Review.
+For a full Hotfix, the caller obtains an independent Release Review before Local Merge.
+Only an authorized `--quick` Hotfix can omit that Review.
 Check risks from that Review that the suite missed.
 Both Hotfix modes retain independent CR and local `smoke` before Local Merge, independent project CI `smoke` and verification of `R`.
 

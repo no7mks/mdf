@@ -5,18 +5,19 @@
    Check `.mdf/config.yaml` and `.mdf/modules.yaml` in this worktree.
 3. Identify the goal and stage from the request, caller and project instructions.
    If the caller requests only specific checks, run just those checks.
-   Otherwise, use [test selection](../references/test-selection.md) to choose checks and assess local reuse.
+   Otherwise, use [Git Scope](../references/git-scope.md) and [test selection](../references/test-selection.md) to choose checks and assess local reuse.
    If a material choice remains unclear, ask the caller.
 4. Select the applicable commands and manual procedures below.
 5. Use the [verification Reference](../references/verification.md) for budgets, Capture, result interpretation and failure handling.
-   When applicable, [judge project CI](../references/test-selection.md#judge-project-ci) and [Coverage](../references/coverage.md).
+   For project CI, use [read-only observation](../references/pr-observe.md) to [judge the results](../references/test-selection.md#judge-project-ci).
+   When applicable, check [Coverage](../references/coverage.md).
 6. Report what the results establish for this target.
 
 A verification request permits relevant local checks. MDF requires no remote, network or `gh` for local verification.
 Check the prerequisites of the project commands themselves. Never publish or deploy.
 Only edit code, tests, Test Tags or configuration within existing authorization.
 If the request permits verification alone, report the proposed changes and reasons without editing files.
-Use remote access only as needed to read PR or CI results.
+MDF needs remote access only to read PR or CI results.
 
 ## Select checks
 
